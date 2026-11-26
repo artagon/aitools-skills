@@ -1,7 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{ErrorKind, Write};
-use std::path::{Path, PathBuf};
+use std::io::{ErrorKind, Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 
@@ -125,10 +128,10 @@ impl LedgerLock {
     /// Read-only commands and `--dry-run` MUST NEVER acquire a lock or create state directories.
     pub fn acquire(paths: &AppPaths) -> Result<Self, AppError> {
         let state_dir = paths.app_state_dir();
-        ensure_private_dir(&state_dir)?;
+        let state_dir_id = ensure_private_dir(&state_dir)?;
 
         let lock_path = paths.ledger_lock_file();
-        let file = open_private_lock_file(&lock_path)?;
+        let (file, lock_fd_id) = open_private_lock_file(&lock_path)?;
 
         let mut rw = RwLock::new(file);
         let (ready_tx, ready_rx) = mpsc::sync_channel::<std::io::Result<()>>(1);
@@ -158,11 +161,18 @@ impl LedgerLock {
             .map_err(|err| AppError::io(&lock_path, err))?;
 
         match ready_rx.recv() {
-            Ok(Ok(())) => Ok(Self {
-                lock_path,
-                release_tx: Some(release_tx),
-                holder: Some(holder),
-            }),
+            Ok(Ok(())) => {
+                let lock = Self {
+                    lock_path: lock_path.clone(),
+                    release_tx: Some(release_tx),
+                    holder: Some(holder),
+                };
+                // While holding the exclusive lock, verify that neither the state directory nor
+                // the `.lock` path was replaced or redirected while waiting for lock acquisition.
+                verify_dir_identity(&state_dir, state_dir_id)?;
+                verify_lock_file_identity(&lock_path, lock_fd_id)?;
+                Ok(lock)
+            }
             Ok(Err(io_err)) => {
                 drop(release_tx);
                 let _ = holder.join();
@@ -190,6 +200,16 @@ impl LedgerLock {
         read_ledger_unlocked(path)
     }
 
+    /// Read and validate the ledger while holding the advisory lock, enforcing scope/project binding.
+    pub fn read_ledger_for_scope(
+        &self,
+        path: &Path,
+        expected_scope: Scope,
+        expected_project_root: Option<&Path>,
+    ) -> Result<Option<Ledger>, AppError> {
+        read_ledger_for_scope(path, expected_scope, expected_project_root)
+    }
+
     /// Atomically write the ledger via sibling `NamedTempFile` rename (`0o700` dir / `0o600` file).
     pub fn write_ledger_atomic(&mut self, path: &Path, ledger: &Ledger) -> Result<(), AppError> {
         if ledger.schema_version != LEDGER_SCHEMA_VERSION {
@@ -198,12 +218,21 @@ impl LedgerLock {
                 expected: LEDGER_SCHEMA_VERSION,
             });
         }
+        validate_ledger_internal_binding(ledger)?;
+        reject_parent_traversal(path, "ledger path")?;
+        reject_redirected_ledger_target(path)?;
 
         let parent = match path.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => parent,
             _ => Path::new("."),
         };
-        ensure_private_dir(parent)?;
+        if parent.file_name() == Some(OsStr::new("projects"))
+            && let Some(state_root) = parent.parent()
+            && !state_root.as_os_str().is_empty()
+        {
+            ensure_private_dir(state_root)?;
+        }
+        let parent_id = ensure_private_dir(parent)?;
 
         let mut payload = serde_json::to_string_pretty(ledger)?;
         payload.push('\n');
@@ -229,8 +258,15 @@ impl LedgerLock {
             .sync_all()
             .map_err(|err| AppError::io(temp.path(), err))?;
 
+        // Re-verify parent directory and destination path immediately before atomic rename.
+        verify_dir_identity(parent, parent_id)?;
+        reject_redirected_ledger_target(path)?;
+
         temp.persist(path)
             .map_err(|err| AppError::io(path, err.error))?;
+
+        // Sync parent directory entry for crash durability (propagating any error).
+        sync_verified_dir(parent, parent_id)?;
         Ok(())
     }
 }
@@ -246,11 +282,50 @@ impl Drop for LedgerLock {
 
 /// Read-only ledger inspection helper that never creates state directories or lock files.
 pub fn read_ledger_unlocked(path: &Path) -> Result<Option<Ledger>, AppError> {
-    let raw = match fs::read_to_string(path) {
-        Ok(raw) => raw,
+    reject_parent_traversal(path, "ledger path")?;
+    if !verify_existing_ledger_parents_for_read(path)? {
+        return Ok(None);
+    }
+
+    let lstat_meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(AppError::io(path, err)),
     };
+    if lstat_meta.file_type().is_symlink() {
+        return Err(AppError::Ledger(format!(
+            "refusing to read symlinked ledger `{}`",
+            path.display()
+        )));
+    }
+    if !lstat_meta.is_file() {
+        return Err(AppError::Ledger(format!(
+            "refusing to read non-regular ledger file `{}`",
+            path.display()
+        )));
+    }
+
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return Err(AppError::Ledger(format!(
+                "ledger `{}` vanished or was redirected during open",
+                path.display()
+            )));
+        }
+        Err(err) => return Err(AppError::io(path, err)),
+    };
+    let fd_meta = file.metadata().map_err(|err| AppError::io(path, err))?;
+    if !fd_meta.is_file() || fs_identity(&fd_meta) != fs_identity(&lstat_meta) {
+        return Err(AppError::Ledger(format!(
+            "ledger `{}` changed identity or became non-regular during open",
+            path.display()
+        )));
+    }
+
+    let mut raw = String::new();
+    file.read_to_string(&mut raw)
+        .map_err(|err| AppError::io(path, err))?;
 
     // Inspect `schema_version` before full deserialization so future schema changes
     // fail closed with `UnsupportedLedgerVersion` rather than a generic field error.
@@ -274,53 +349,350 @@ pub fn read_ledger_unlocked(path: &Path) -> Result<Option<Ledger>, AppError> {
             expected: LEDGER_SCHEMA_VERSION,
         });
     }
+    validate_ledger_internal_binding(&ledger)?;
 
     Ok(Some(ledger))
 }
 
-fn ensure_private_dir(dir: &Path) -> Result<(), AppError> {
-    if let Ok(meta) = fs::symlink_metadata(dir) {
-        if meta.file_type().is_symlink() {
+/// Read-only ledger inspection helper that enforces expected `scope` and `project_root` binding.
+pub fn read_ledger_for_scope(
+    path: &Path,
+    expected_scope: Scope,
+    expected_project_root: Option<&Path>,
+) -> Result<Option<Ledger>, AppError> {
+    let Some(ledger) = read_ledger_unlocked(path)? else {
+        return Ok(None);
+    };
+    validate_ledger_scope_binding(&ledger, expected_scope, expected_project_root)?;
+    Ok(Some(ledger))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FsIdentity {
+    dev: u64,
+    ino: u64,
+}
+
+#[cfg(unix)]
+fn fs_identity(meta: &fs::Metadata) -> FsIdentity {
+    FsIdentity {
+        dev: meta.dev(),
+        ino: meta.ino(),
+    }
+}
+
+#[cfg(not(unix))]
+fn fs_identity(_meta: &fs::Metadata) -> FsIdentity {
+    FsIdentity { dev: 0, ino: 0 }
+}
+
+fn validate_ledger_internal_binding(ledger: &Ledger) -> Result<(), AppError> {
+    match ledger.scope {
+        Scope::User => {
+            if let Some(root) = &ledger.project_root {
+                return Err(AppError::Ledger(format!(
+                    "user-scope ledger must not specify project_root (`{}`)",
+                    root.display()
+                )));
+            }
+        }
+        Scope::Project => match &ledger.project_root {
+            Some(root) if !root.as_os_str().is_empty() => {}
+            _ => {
+                return Err(AppError::Ledger(
+                    "project-scope ledger is missing a non-empty project_root".to_owned(),
+                ));
+            }
+        },
+    }
+    Ok(())
+}
+
+fn validate_ledger_scope_binding(
+    ledger: &Ledger,
+    expected_scope: Scope,
+    expected_project_root: Option<&Path>,
+) -> Result<(), AppError> {
+    validate_ledger_internal_binding(ledger)?;
+    if ledger.scope != expected_scope {
+        return Err(AppError::Ledger(format!(
+            "ledger scope mismatch: found `{}`, expected `{expected_scope}`",
+            ledger.scope
+        )));
+    }
+    match expected_scope {
+        Scope::User => {
+            if expected_project_root.is_some() {
+                return Err(AppError::Ledger(
+                    "user-scope ledger verification must not specify an expected project_root"
+                        .to_owned(),
+                ));
+            }
+        }
+        Scope::Project => {
+            let expected_root = expected_project_root
+                .filter(|root| !root.as_os_str().is_empty())
+                .ok_or_else(|| {
+                    AppError::Ledger(
+                        "project-scope ledger verification requires a non-empty expected project_root"
+                            .to_owned(),
+                    )
+                })?;
+            if ledger.project_root.as_deref() != Some(expected_root) {
+                return Err(AppError::Ledger(format!(
+                    "ledger project_root mismatch: found `{:?}`, expected `{}`",
+                    ledger.project_root,
+                    expected_root.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn reject_parent_traversal(path: &Path, label: &str) -> Result<(), AppError> {
+    if path.as_os_str().is_empty() {
+        return Err(AppError::Ledger(format!("{label} must not be empty")));
+    }
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(AppError::Ledger(format!(
+            "{label} contains parent-directory traversal: `{}`",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Verify existing immediate ledger parent directories without creating any directory.
+/// Returns `Ok(false)` if a parent directory does not exist (clean missing ledger).
+fn verify_existing_ledger_parents_for_read(path: &Path) -> Result<bool, AppError> {
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(true);
+    };
+    if parent.file_name() == Some(OsStr::new("projects"))
+        && let Some(state_root) = parent.parent()
+        && !state_root.as_os_str().is_empty()
+        && !check_existing_dir_not_symlink(state_root)?
+    {
+        return Ok(false);
+    }
+    check_existing_dir_not_symlink(parent)
+}
+
+fn check_existing_dir_not_symlink(dir: &Path) -> Result<bool, AppError> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(AppError::Ledger(format!(
+            "refusing to use symlinked state directory `{}`",
+            dir.display()
+        ))),
+        Ok(meta) if !meta.is_dir() => Err(AppError::Ledger(format!(
+            "state path `{}` is not a directory",
+            dir.display()
+        ))),
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(AppError::io(dir, err)),
+    }
+}
+
+fn reject_redirected_ledger_target(path: &Path) -> Result<(), AppError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(AppError::Ledger(format!(
+            "refusing to overwrite symlinked ledger `{}`",
+            path.display()
+        ))),
+        Ok(meta) if !meta.is_file() => Err(AppError::Ledger(format!(
+            "refusing to overwrite non-regular ledger path `{}`",
+            path.display()
+        ))),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(AppError::io(path, err)),
+    }
+}
+
+fn ensure_private_dir(dir: &Path) -> Result<FsIdentity, AppError> {
+    reject_parent_traversal(dir, "state directory")?;
+
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
             return Err(AppError::Ledger(format!(
                 "refusing to use symlinked state directory `{}`",
                 dir.display()
             )));
         }
-        if !meta.is_dir() {
+        Ok(meta) if !meta.is_dir() => {
             return Err(AppError::Ledger(format!(
                 "state path `{}` is not a directory",
                 dir.display()
             )));
         }
+        Ok(_) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            create_private_dir_components(dir)?;
+        }
+        Err(err) => return Err(AppError::io(dir, err)),
+    }
+
+    let lstat_meta = fs::symlink_metadata(dir).map_err(|err| AppError::io(dir, err))?;
+    if lstat_meta.file_type().is_symlink() {
+        return Err(AppError::Ledger(format!(
+            "refusing to use symlinked state directory `{}`",
+            dir.display()
+        )));
+    }
+    if !lstat_meta.is_dir() {
+        return Err(AppError::Ledger(format!(
+            "state path `{}` is not a directory",
+            dir.display()
+        )));
+    }
+
+    let dir_file = File::open(dir).map_err(|err| AppError::io(dir, err))?;
+    let fd_meta = dir_file.metadata().map_err(|err| AppError::io(dir, err))?;
+    let expected_id = fs_identity(&lstat_meta);
+    if !fd_meta.is_dir() || fs_identity(&fd_meta) != expected_id {
+        return Err(AppError::Ledger(format!(
+            "state directory `{}` changed identity or became a symlink during open",
+            dir.display()
+        )));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        dir_file
+            .set_permissions(fs::Permissions::from_mode(0o700))
+            .map_err(|err| AppError::io(dir, err))?;
+    }
+
+    Ok(expected_id)
+}
+
+fn create_private_dir_components(dir: &Path) -> Result<(), AppError> {
+    let mut missing = Vec::new();
+    let mut cursor = dir;
+    loop {
+        match fs::symlink_metadata(cursor) {
+            Ok(meta) => {
+                if !meta.is_dir() && !meta.file_type().is_symlink() {
+                    return Err(AppError::Ledger(format!(
+                        "state ancestor `{}` is not a directory",
+                        cursor.display()
+                    )));
+                }
+                if meta.file_type().is_symlink() {
+                    let target_meta =
+                        fs::metadata(cursor).map_err(|err| AppError::io(cursor, err))?;
+                    if !target_meta.is_dir() {
+                        return Err(AppError::Ledger(format!(
+                            "state ancestor `{}` is not a directory",
+                            cursor.display()
+                        )));
+                    }
+                }
+                break;
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                missing.push(cursor);
+                match cursor.parent() {
+                    Some(parent) if !parent.as_os_str().is_empty() && parent != cursor => {
+                        cursor = parent;
+                    }
+                    _ => break,
+                }
+            }
+            Err(err) => return Err(AppError::io(cursor, err)),
+        }
     }
 
     let mut builder = DirBuilder::new();
-    builder.recursive(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(0o700);
     }
-    builder.create(dir).map_err(|err| AppError::io(dir, err))?;
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
-            .map_err(|err| AppError::io(dir, err))?;
+    for component in missing.into_iter().rev() {
+        match builder.create(component) {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                let meta = fs::symlink_metadata(component)
+                    .map_err(|io_err| AppError::io(component, io_err))?;
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(AppError::Ledger(format!(
+                        "state directory `{}` became a symlink or non-directory during creation",
+                        component.display()
+                    )));
+                }
+            }
+            Err(err) => return Err(AppError::io(component, err)),
+        }
     }
-
     Ok(())
 }
 
-fn open_private_lock_file(lock_path: &Path) -> Result<File, AppError> {
-    if let Ok(meta) = fs::symlink_metadata(lock_path)
-        && meta.file_type().is_symlink()
+fn verify_dir_identity(dir: &Path, expected: FsIdentity) -> Result<(), AppError> {
+    let meta = fs::symlink_metadata(dir).map_err(|err| AppError::io(dir, err))?;
+    if meta.file_type().is_symlink() {
+        return Err(AppError::Ledger(format!(
+            "refusing to use symlinked state directory `{}`",
+            dir.display()
+        )));
+    }
+    if !meta.is_dir() || fs_identity(&meta) != expected {
+        return Err(AppError::Ledger(format!(
+            "state directory `{}` changed identity before operation completed",
+            dir.display()
+        )));
+    }
+    Ok(())
+}
+
+fn sync_verified_dir(dir: &Path, expected: FsIdentity) -> Result<(), AppError> {
+    let lstat_meta = fs::symlink_metadata(dir).map_err(|err| AppError::io(dir, err))?;
+    if lstat_meta.file_type().is_symlink()
+        || !lstat_meta.is_dir()
+        || fs_identity(&lstat_meta) != expected
     {
         return Err(AppError::Ledger(format!(
-            "refusing to lock symlinked lock file `{}`",
-            lock_path.display()
+            "state directory `{}` changed identity before directory sync",
+            dir.display()
         )));
+    }
+    let dir_file = File::open(dir).map_err(|err| AppError::io(dir, err))?;
+    let fd_meta = dir_file.metadata().map_err(|err| AppError::io(dir, err))?;
+    if !fd_meta.is_dir() || fs_identity(&fd_meta) != expected {
+        return Err(AppError::Ledger(format!(
+            "state directory `{}` changed identity during directory sync open",
+            dir.display()
+        )));
+    }
+    dir_file.sync_all().map_err(|err| AppError::io(dir, err))?;
+    Ok(())
+}
+
+fn open_private_lock_file(lock_path: &Path) -> Result<(File, FsIdentity), AppError> {
+    reject_parent_traversal(lock_path, "lock path")?;
+    match fs::symlink_metadata(lock_path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(AppError::Ledger(format!(
+                "refusing to lock symlinked lock file `{}`",
+                lock_path.display()
+            )));
+        }
+        Ok(meta) if !meta.is_file() => {
+            return Err(AppError::Ledger(format!(
+                "refusing to lock non-regular lock file `{}`",
+                lock_path.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(AppError::io(lock_path, err)),
     }
 
     let mut opts = OpenOptions::new();
@@ -334,6 +706,24 @@ fn open_private_lock_file(lock_path: &Path) -> Result<File, AppError> {
         .open(lock_path)
         .map_err(|err| AppError::io(lock_path, err))?;
 
+    let fd_meta = file
+        .metadata()
+        .map_err(|err| AppError::io(lock_path, err))?;
+    let lstat_meta = fs::symlink_metadata(lock_path).map_err(|err| AppError::io(lock_path, err))?;
+    if lstat_meta.file_type().is_symlink() {
+        return Err(AppError::Ledger(format!(
+            "refusing to lock symlinked lock file `{}`",
+            lock_path.display()
+        )));
+    }
+    let fd_id = fs_identity(&fd_meta);
+    if !fd_meta.is_file() || !lstat_meta.is_file() || fd_id != fs_identity(&lstat_meta) {
+        return Err(AppError::Ledger(format!(
+            "lock file `{}` changed identity or became non-regular during open",
+            lock_path.display()
+        )));
+    }
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -341,7 +731,33 @@ fn open_private_lock_file(lock_path: &Path) -> Result<File, AppError> {
             .map_err(|err| AppError::io(lock_path, err))?;
     }
 
-    Ok(file)
+    Ok((file, fd_id))
+}
+
+fn verify_lock_file_identity(lock_path: &Path, expected: FsIdentity) -> Result<(), AppError> {
+    let meta = match fs::symlink_metadata(lock_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return Err(AppError::Ledger(format!(
+                "lock file `{}` was unlinked while acquiring lock",
+                lock_path.display()
+            )));
+        }
+        Err(err) => return Err(AppError::io(lock_path, err)),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(AppError::Ledger(format!(
+            "lock file `{}` was replaced with a symlink while acquiring lock",
+            lock_path.display()
+        )));
+    }
+    if !meta.is_file() || fs_identity(&meta) != expected {
+        return Err(AppError::Ledger(format!(
+            "lock file `{}` was replaced with a different inode while acquiring lock",
+            lock_path.display()
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -557,6 +973,237 @@ mod tests {
 
         // After both are dropped, non-blocking lock acquisition succeeds cleanly.
         let _guard = probe_rw.try_write()?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_and_dangling_ledger_fail_closed_on_read_and_write()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new()?;
+        let paths = test_paths(tmp.path());
+        let ledger_path = Ledger::ledger_path(&paths, Scope::User);
+        let other_ledger = tmp.path().join("other-valid-ledger.json");
+        let valid = sample_ledger(&paths, Scope::User);
+        fs::write(&other_ledger, serde_json::to_string_pretty(&valid)?)?;
+
+        let mut lock = LedgerLock::acquire(&paths)?;
+
+        // 1. Symlink pointing to another valid schema-v1 ledger fails closed on read and write.
+        symlink(&other_ledger, &ledger_path)?;
+        assert!(matches!(
+            read_ledger_unlocked(&ledger_path),
+            Err(AppError::Ledger(_))
+        ));
+        assert!(matches!(
+            lock.read_ledger(&ledger_path),
+            Err(AppError::Ledger(_))
+        ));
+        assert!(matches!(
+            lock.write_ledger_atomic(&ledger_path, &valid),
+            Err(AppError::Ledger(_))
+        ));
+        // Original link and target remain untouched.
+        assert!(fs::symlink_metadata(&ledger_path)?.file_type().is_symlink());
+        fs::remove_file(&ledger_path)?;
+
+        // 2. Dangling symlink at ledger path fails closed (never treated as fresh/None).
+        symlink(tmp.path().join("does-not-exist.json"), &ledger_path)?;
+        assert!(matches!(
+            read_ledger_unlocked(&ledger_path),
+            Err(AppError::Ledger(_))
+        ));
+        assert!(matches!(
+            lock.read_ledger(&ledger_path),
+            Err(AppError::Ledger(_))
+        ));
+        assert!(matches!(
+            lock.write_ledger_atomic(&ledger_path, &valid),
+            Err(AppError::Ledger(_))
+        ));
+        fs::remove_file(&ledger_path)?;
+
+        // 3. Symlinked projects parent directory fails closed on read and write.
+        let outside_dir = tmp.path().join("outside-projects");
+        fs::create_dir_all(&outside_dir)?;
+        let project_ledger = Ledger::ledger_path(&paths, Scope::Project);
+        let projects_parent = project_ledger
+            .parent()
+            .ok_or("expected projects parent dir")?;
+        symlink(&outside_dir, projects_parent)?;
+        assert!(matches!(
+            read_ledger_unlocked(&project_ledger),
+            Err(AppError::Ledger(_))
+        ));
+        let proj_sample = sample_ledger(&paths, Scope::Project);
+        assert!(matches!(
+            lock.write_ledger_atomic(&project_ledger, &proj_sample),
+            Err(AppError::Ledger(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn scope_and_project_root_mismatch_fails_closed() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let paths = test_paths(tmp.path());
+        let user_path = Ledger::ledger_path(&paths, Scope::User);
+        let proj_path = Ledger::ledger_path(&paths, Scope::Project);
+        let user_ledger = sample_ledger(&paths, Scope::User);
+        let proj_ledger = sample_ledger(&paths, Scope::Project);
+
+        let mut lock = LedgerLock::acquire(&paths)?;
+        lock.write_ledger_atomic(&user_path, &user_ledger)?;
+        lock.write_ledger_atomic(&proj_path, &proj_ledger)?;
+
+        // Matching bindings succeed.
+        assert_eq!(
+            read_ledger_for_scope(&user_path, Scope::User, None)?,
+            Some(user_ledger.clone())
+        );
+        assert_eq!(
+            lock.read_ledger_for_scope(&proj_path, Scope::Project, Some(&paths.project_dir))?,
+            Some(proj_ledger.clone())
+        );
+
+        // User ledger loaded as Project scope fails closed.
+        assert!(matches!(
+            read_ledger_for_scope(&user_path, Scope::Project, Some(&paths.project_dir)),
+            Err(AppError::Ledger(_))
+        ));
+
+        // Project ledger loaded as User scope fails closed.
+        assert!(matches!(
+            lock.read_ledger_for_scope(&proj_path, Scope::User, None),
+            Err(AppError::Ledger(_))
+        ));
+
+        // Project ledger loaded for a different project_root fails closed.
+        let other_project = tmp.path().join("other-project");
+        assert!(matches!(
+            read_ledger_for_scope(&proj_path, Scope::Project, Some(&other_project)),
+            Err(AppError::Ledger(_))
+        ));
+
+        // Internally inconsistent ledger (user scope with project_root) fails closed on load/write.
+        let mut bogus_user = user_ledger;
+        bogus_user.project_root = Some(paths.project_dir.clone());
+        assert!(matches!(
+            lock.write_ledger_atomic(&user_path, &bogus_user),
+            Err(AppError::Ledger(_))
+        ));
+        fs::write(&user_path, serde_json::to_string_pretty(&bogus_user)?)?;
+        assert!(matches!(
+            read_ledger_unlocked(&user_path),
+            Err(AppError::Ledger(_))
+        ));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_state_dir_and_lock_file_fail_closed_in_acquire()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new()?;
+        let paths = test_paths(tmp.path());
+        fs::create_dir_all(&paths.xdg_state_home)?;
+
+        // 1. Symlinked state directory is rejected without modifying target permissions.
+        let target_dir = tmp.path().join("real-target-dir");
+        fs::create_dir_all(&target_dir)?;
+        fs::set_permissions(&target_dir, fs::Permissions::from_mode(0o755))?;
+        symlink(&target_dir, paths.app_state_dir())?;
+        assert!(matches!(
+            LedgerLock::acquire(&paths),
+            Err(AppError::Ledger(_))
+        ));
+        assert_eq!(
+            fs::metadata(&target_dir)?.permissions().mode() & 0o777,
+            0o755
+        );
+        fs::remove_file(paths.app_state_dir())?;
+
+        // 2. Symlinked `.lock` file is rejected without modifying target file permissions.
+        fs::create_dir_all(paths.app_state_dir())?;
+        let target_file = tmp.path().join("victim-file");
+        fs::write(&target_file, b"keep-perms")?;
+        fs::set_permissions(&target_file, fs::Permissions::from_mode(0o644))?;
+        symlink(&target_file, paths.ledger_lock_file())?;
+        assert!(matches!(
+            LedgerLock::acquire(&paths),
+            Err(AppError::Ledger(_))
+        ));
+        assert_eq!(
+            fs::metadata(&target_file)?.permissions().mode() & 0o777,
+            0o644
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_file_replaced_while_waiting_fails_closed() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let paths = test_paths(tmp.path());
+
+        let lock1 = LedgerLock::acquire(&paths)?;
+        let lock_path = lock1.lock_path().to_path_buf();
+
+        let waiter_paths = paths.clone();
+        let (started_tx, started_rx) = mpsc::channel();
+        let handle = thread::spawn(move || -> Result<(), AppError> {
+            let _ = started_tx.send(());
+            let _lock2 = LedgerLock::acquire(&waiter_paths)?;
+            Ok(())
+        });
+
+        started_rx.recv_timeout(Duration::from_secs(5))?;
+        // Allow waiter thread to open the original `.lock` inode and block on flock.
+        thread::sleep(Duration::from_millis(80));
+
+        // Replace `.lock` with a fresh inode while lock1 is still held.
+        let replacement = paths.app_state_dir().join(".lock-replacement");
+        fs::write(&replacement, b"")?;
+        fs::rename(&replacement, &lock_path)?;
+
+        // Release lock1; waiter wakes on the unlinked inode and must reject the inode mismatch.
+        drop(lock1);
+        match handle.join() {
+            Ok(result) => assert!(matches!(result, Err(AppError::Ledger(_)))),
+            Err(_) => return Err("waiter thread panicked".into()),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sync_verified_dir_propagates_errors_on_identity_mismatch_or_missing_dir()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let missing = tmp.path().join("missing-dir");
+        assert!(matches!(
+            sync_verified_dir(&missing, FsIdentity { dev: 0, ino: 0 }),
+            Err(AppError::Io { .. })
+        ));
+
+        #[cfg(unix)]
+        {
+            let real_dir = tmp.path().join("real-dir");
+            fs::create_dir_all(&real_dir)?;
+            let actual = fs_identity(&fs::symlink_metadata(&real_dir)?);
+            let wrong = FsIdentity {
+                dev: actual.dev,
+                ino: actual.ino.wrapping_add(1),
+            };
+            assert!(matches!(
+                sync_verified_dir(&real_dir, wrong),
+                Err(AppError::Ledger(_))
+            ));
+            sync_verified_dir(&real_dir, actual)?;
+        }
         Ok(())
     }
 }
