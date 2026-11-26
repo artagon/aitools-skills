@@ -80,7 +80,7 @@ pub enum DestOrigin {
         is_homebrew_owned: bool,
         identity: Option<FileIdentity>,
     },
-    /// Unmanaged real directory (fails closed unless `--force`).
+    /// Unmanaged real directory (replacement requires the symlink backend and `--force`).
     UnmanagedDir {
         identity: Option<FileIdentity>,
     },
@@ -292,7 +292,7 @@ fn is_homebrew_target(paths: &AppPaths, resolved_target: &Path, broken: bool) ->
         .any(|root| resolved_target.starts_with(root))
 }
 
-fn resolve_with_missing_suffix(path: &Path) -> Option<PathBuf> {
+pub(crate) fn resolve_with_missing_suffix(path: &Path) -> Option<PathBuf> {
     if has_parent_component(path) {
         return None;
     }
@@ -556,6 +556,12 @@ fn destination_diagnostics(
             DiagnosticCode::UnmanagedDirConflict,
             "Existing file conflicts with the selected backend",
         )],
+        DestOrigin::UnmanagedDir { .. } if decision.backend == RoutingBackend::Apm => {
+            vec![Diagnostic::error(
+                DiagnosticCode::UnmanagedDirConflict,
+                "APM cannot replace an unmanaged destination directory",
+            )]
+        }
         DestOrigin::LedgerApmDir { .. } | DestOrigin::UnmanagedDir { .. } => {
             if options.force {
                 vec![Diagnostic::warning(
@@ -1227,9 +1233,17 @@ mod tests {
         assert_eq!(report.diagnostics[0].severity, Severity::Error);
         options.force = true;
         let report = run_preflight(&paths, &discovery, &targets, None, &options)?;
-        assert!(!report.blocked);
-        assert_eq!(report.diagnostics.len(), 1);
-        assert_eq!(report.diagnostics[0].severity, Severity::Warning);
+        assert!(report.blocked);
+        assert!(report.dest_checks[0].blocking);
+        assert!(!report.dest_checks[1].blocking);
+        assert_eq!(report.diagnostics.len(), 2);
+        for (harness, severity) in [("claude", Severity::Error), ("codex", Severity::Warning)] {
+            assert!(report.diagnostics.iter().any(|diagnostic| {
+                diagnostic.code == DiagnosticCode::UnmanagedDirConflict
+                    && diagnostic.severity == severity
+                    && diagnostic.target.as_deref() == Some(harness)
+            }));
+        }
 
         let ledger = ledger(&paths, &dest, BackendKind::Apm, None);
         options.force = false;

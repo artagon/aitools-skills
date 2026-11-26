@@ -196,6 +196,14 @@ pub fn discover_tap_formulae(
             }
         };
         let Some(tap) = receipt_tap(&receipt) else {
+            result.diagnostics.push(
+                Diagnostic::error(
+                    DiagnosticCode::InvalidPackageManifest,
+                    "Homebrew installation receipt is missing `source.tap`",
+                )
+                .with_formula(&name)
+                .with_path(&receipt_path),
+            );
             continue;
         };
         if !tap.eq_ignore_ascii_case(&options.tap) {
@@ -660,7 +668,7 @@ fn sorted_child_names(dir: &Path) -> Result<Vec<String>, AppError> {
     Ok(names)
 }
 
-fn read_install_receipt(path: &Path) -> Result<Option<serde_json::Value>, &'static str> {
+pub(crate) fn read_install_receipt(path: &Path) -> Result<Option<serde_json::Value>, &'static str> {
     use std::io::ErrorKind;
 
     let unreadable = "Cannot read Homebrew installation receipt";
@@ -685,12 +693,12 @@ fn read_install_receipt(path: &Path) -> Result<Option<serde_json::Value>, &'stat
         .map_err(|_| "Malformed JSON in Homebrew installation receipt")
 }
 
-fn receipt_tap(receipt: &serde_json::Value) -> Option<String> {
+pub(crate) fn receipt_tap(receipt: &serde_json::Value) -> Option<String> {
     receipt
         .get("source")?
         .get("tap")?
         .as_str()
-        .filter(|t| !t.is_empty())
+        .filter(|t| !t.trim().is_empty())
         .map(ToOwned::to_owned)
 }
 
@@ -1208,6 +1216,34 @@ mod tests {
         assert!(result.formulae.is_empty());
         assert_eq!(result.diagnostics.len(), 2);
         for (name, receipt) in [("malformed", malformed), ("unreadable", unreadable)] {
+            assert!(result.diagnostics.iter().any(|diagnostic| {
+                diagnostic.code == DiagnosticCode::InvalidPackageManifest
+                    && diagnostic.severity == Severity::Error
+                    && diagnostic.formula.as_deref() == Some(name)
+                    && diagnostic.path.as_deref() == Some(receipt.as_path())
+            }));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn diagnoses_receipts_with_missing_or_empty_tap() -> TestResult {
+        let tmp = TempDir::new()?;
+        let paths = paths_for(&tmp, &tmp.path().join("brew"))?;
+        for (name, contents) in [
+            ("missing-tap", "{}"),
+            ("empty-tap", r#"{"source":{"tap":""}}"#),
+            ("blank-tap", r#"{"source":{"tap":"  "}}"#),
+        ] {
+            let receipt = paths.brew_opt_dir().join(name).join("INSTALL_RECEIPT.json");
+            write(&receipt, contents)?;
+        }
+
+        let result = discover_tap_formulae(&paths, &DiscoveryOptions::default())?;
+        assert!(result.formulae.is_empty());
+        assert_eq!(result.diagnostics.len(), 3);
+        for name in ["missing-tap", "empty-tap", "blank-tap"] {
+            let receipt = paths.brew_opt_dir().join(name).join("INSTALL_RECEIPT.json");
             assert!(result.diagnostics.iter().any(|diagnostic| {
                 diagnostic.code == DiagnosticCode::InvalidPackageManifest
                     && diagnostic.severity == Severity::Error

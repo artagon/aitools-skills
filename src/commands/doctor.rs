@@ -29,8 +29,12 @@ pub fn run(ctx: &AppContext, _args: &DoctorArgs) -> Result<CommandReport, AppErr
         config.tap.escape_debug()
     )];
 
-    // 1. OpenAPM probe & PATH shadowing check.
-    let apm_probe = ApmBackend::probe(&ctx.env)?;
+    // 1. OpenAPM probe & PATH shadowing check (`--dry-run` scans PATH only; never spawns `apm`).
+    let apm_probe = if config.dry_run {
+        ApmBackend::probe_path_only(&ctx.env)
+    } else {
+        ApmBackend::probe(&ctx.env)?
+    };
     let apm_shadowed = !apm_probe.shadowed_paths.is_empty();
     if !apm_probe.available {
         if config.backend == BackendChoice::Apm {
@@ -470,7 +474,7 @@ pub fn run(ctx: &AppContext, _args: &DoctorArgs) -> Result<CommandReport, AppErr
         },
     });
 
-    let mut report = CommandReport::new("doctor", false, data);
+    let mut report = CommandReport::new("doctor", config.dry_run, data);
     report.human_lines = human_lines;
     report.diagnostics = diagnostics;
     Ok(report)
@@ -1120,6 +1124,39 @@ mod tests {
         assert!(!ctx.paths.xdg_state_home.exists());
         assert!(!ctx.paths.xdg_cache_home.exists());
         assert!(!ctx.paths.project_dir.exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dry_run_scans_path_without_spawning_apm_and_reports_dry_run() -> TestResult {
+        // R8-01: `doctor --dry-run` must never spawn `apm --version`.
+        let tmp = TempDir::new()?;
+        let root = fs::canonicalize(tmp.path())?;
+        let spawned = root.join("apm-spawned.log");
+        let script = format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\necho 'apm 0.35.0'\n",
+            spawned.display()
+        );
+        write_executable(&root.join("bin1/apm"), &script)?;
+        write_executable(&root.join("bin2/apm"), &script)?;
+        let joined = std::env::join_paths([root.join("bin1"), root.join("bin2")])?;
+        let mut ctx = context_with_path(&root, joined.as_os_str())?;
+        ctx.config.dry_run = true;
+
+        let report = run(&ctx, &DoctorArgs::default())?;
+        assert!(report.dry_run);
+        assert_eq!(report.data["apm"]["available"], true);
+        assert!(report.data["apm"]["version"].is_null());
+        assert_eq!(report.data["apm"]["path"], to_value(root.join("bin1/apm"))?);
+        assert_eq!(report.data["apm"]["shadowed"], true);
+        assert!(!spawned.exists(), "dry-run must never spawn `apm`");
+
+        ctx.config.dry_run = false;
+        let live = run(&ctx, &DoctorArgs::default())?;
+        assert!(!live.dry_run);
+        assert_eq!(live.data["apm"]["version"], "apm 0.35.0");
+        assert_eq!(fs::read_to_string(&spawned)?, "--version\n");
         Ok(())
     }
 

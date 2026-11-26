@@ -37,6 +37,11 @@ const SENSITIVE_KEY_FRAGMENTS: &[&str] = &[
     "credential",
     "private-key",
     "private_key",
+    "privatekey",
+    "access-key",
+    "access_key",
+    "accesskey",
+    "cookie",
 ];
 /// Words whose following token is a credential (`Bearer <token>`, `Basic <b64>`).
 const SENSITIVE_SCHEME_WORDS: &[&str] = &["bearer", "basic", "token"];
@@ -127,8 +132,19 @@ impl Invocation {
 impl ApmBackend {
     /// Probe `$PATH` for `apm`, its version, and any shadowing binaries.
     pub fn probe(env: &dyn EnvLookup) -> Result<ApmProbeInfo, AppError> {
+        let mut info = Self::probe_path_only(env);
+        if let Some(first) = info.path.as_deref() {
+            info.version = probe_version(first, env);
+        }
+        Ok(info)
+    }
+
+    /// Subprocess-free `$PATH` scan for `apm` and any shadowing binaries (`version` is `None`).
+    ///
+    /// Read-only previews (`--dry-run`) use this so they never spawn `apm --version`.
+    pub fn probe_path_only(env: &dyn EnvLookup) -> ApmProbeInfo {
         let Some(path_var) = env.get_os("PATH") else {
-            return Ok(ApmProbeInfo::default());
+            return ApmProbeInfo::default();
         };
 
         let mut found: Vec<PathBuf> = Vec::new();
@@ -152,15 +168,14 @@ impl ApmBackend {
 
         let mut found = found.into_iter();
         let Some(first) = found.next() else {
-            return Ok(ApmProbeInfo::default());
+            return ApmProbeInfo::default();
         };
-        let version = probe_version(&first, env);
-        Ok(ApmProbeInfo {
+        ApmProbeInfo {
             available: true,
             path: Some(first),
-            version,
+            version: None,
             shadowed_paths: found.collect(),
-        })
+        }
     }
 
     /// Execute `apm audit --ci` inside `working_dir` (`~/.apm` for user scope, `<project_dir>` for project scope).
@@ -217,29 +232,7 @@ impl ApmBackend {
     }
 
     fn ensure_offline_safe(&self, state: &ApmManifestState, command: &str) -> Result<(), AppError> {
-        if !self.offline || state.remote_apm_deps.is_empty() {
-            return Ok(());
-        }
-        // `remote_apm_deps` holds field locators and safe hints only; redact again as a
-        // defense-in-depth measure so no credential can reach diagnostics.
-        let count = state.remote_apm_deps.len();
-        let message = redact_sensitive_text(&format!(
-            "--offline forbids {count} remote APM dependenc{} in `{}`: {}",
-            if count == 1 { "y" } else { "ies" },
-            state.path.display(),
-            state.remote_apm_deps.join(", ")
-        ));
-        Err(AppError::Operational {
-            command: command.to_owned(),
-            message: message.clone(),
-            diagnostics: vec![
-                Diagnostic::error(DiagnosticCode::OfflineRemoteDeps, message)
-                    .with_path(&state.path)
-                    .with_hint(
-                        "rerun with `--backend symlink`, or drop `--offline` to let `apm` fetch remote dependencies",
-                    ),
-            ],
-        })
+        ensure_offline_manifest_safe(self.offline, state, command)
     }
 
     /// Describe an APM action without spawning `apm` or touching the filesystem.
@@ -308,6 +301,7 @@ impl ApmBackend {
                 let manifest = scope_manifest(paths, *scope);
                 let state = inspect_apm_manifest(&manifest)?;
                 if !state.exists {
+                    ensure_no_residual_deployment(&manifest, source_path)?;
                     return Ok(result(
                         action,
                         ActionStatus::Skipped,
@@ -318,6 +312,7 @@ impl ApmBackend {
                     ));
                 }
                 if !manifest_declares_package(&state, source_path, paths, *scope) {
+                    ensure_no_residual_deployment(&manifest, source_path)?;
                     return Ok(result(
                         action,
                         ActionStatus::Skipped,
@@ -520,6 +515,82 @@ fn scope_manifest(paths: &AppPaths, scope: Scope) -> PathBuf {
         Scope::User => paths.user_apm_manifest(),
         Scope::Project => paths.project_apm_manifest(),
     }
+}
+
+/// Lockfile names that OpenAPM may write beside a scope `apm.yml`.
+const SCOPE_LOCK_FILES: &[&str] = &["apm.lock.yaml", "apm.lock.yml"];
+
+/// Fail closed when `apm.yml` no longer declares `source_path` but the scope lockfile or
+/// `apm_modules/_local/<basename>` still records it.
+///
+/// Retiring the ledger entry in that partial state would strand the deployment, so the error
+/// keeps ledger ownership until the operator repairs the scope.
+fn ensure_no_residual_deployment(manifest: &Path, source_path: &Path) -> Result<(), AppError> {
+    let Some(scope_dir) = manifest.parent() else {
+        return Err(AppError::Apm(format!(
+            "cannot resolve the scope directory of `{}`",
+            manifest.display()
+        )));
+    };
+    let Some(basename) = source_path.file_name().and_then(OsStr::to_str) else {
+        return Err(AppError::Apm(format!(
+            "cannot derive an APM package name from `{}`",
+            source_path.display()
+        )));
+    };
+    let mut residue = Vec::new();
+    let module_dir = scope_dir.join("apm_modules").join("_local").join(basename);
+    match fs::symlink_metadata(&module_dir) {
+        Ok(_) => residue.push(format!("`{}`", module_dir.display())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(AppError::Apm(format!(
+                "cannot inspect `{}`: {err}",
+                module_dir.display()
+            )));
+        }
+    }
+    for lock_name in SCOPE_LOCK_FILES {
+        let lock_path = scope_dir.join(lock_name);
+        let raw = match fs::read_to_string(&lock_path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(AppError::Apm(format!(
+                    "cannot read `{}`: {err}",
+                    lock_path.display()
+                )));
+            }
+        };
+        if lockfile_mentions_package(&raw, source_path, basename) {
+            residue.push(format!("`{}`", lock_path.display()));
+        }
+    }
+    if residue.is_empty() {
+        return Ok(());
+    }
+    Err(AppError::Apm(format!(
+        "inconsistent APM state: `{}` no longer declares `{}`, but {} still record(s) it; \
+         keeping ledger ownership (run `apm install` in the scope or restore the declaration, then rerun)",
+        manifest.display(),
+        source_path.display(),
+        residue.join(" and ")
+    )))
+}
+
+/// True if `raw` lockfile text names `source_path` or the `_local/<basename>` module.
+fn lockfile_mentions_package(raw: &str, source_path: &Path, basename: &str) -> bool {
+    let full = source_path.to_string_lossy();
+    if !full.is_empty() && raw.contains(full.as_ref()) {
+        return true;
+    }
+    let needle = format!("_local/{basename}");
+    raw.match_indices(&needle).any(|(idx, _)| {
+        raw[idx + needle.len()..]
+            .chars()
+            .next()
+            .is_none_or(|next| !(next.is_ascii_alphanumeric() || matches!(next, '_' | '-' | '.')))
+    })
 }
 
 /// True if any local APM dependency in `state` resolves to `source_path`.
@@ -739,12 +810,53 @@ fn stderr_snippet(stderr: &[u8]) -> String {
     }
 }
 
-/// Scrub credentials from free text before it reaches errors or diagnostics.
+/// Fail closed when `--offline` is set and `state` declares remote APM dependencies.
 ///
-/// Redacts URL userinfo (`://user:pass@` -> `://<redacted>@`), query strings
-/// (`?a=b` -> `?<redacted>`), values of sensitive `key=value` / `key: value` pairs,
-/// `Bearer`/`Basic`/`token` credentials, and well-known token prefixes. Whitespace is preserved.
-fn redact_sensitive_text(s: &str) -> String {
+/// `sync` calls this during both planning passes (before the ledger lock and before any
+/// teardown); the APM backend calls it again before each `apm install`.
+pub(crate) fn ensure_offline_manifest_safe(
+    offline: bool,
+    state: &ApmManifestState,
+    command: &str,
+) -> Result<(), AppError> {
+    if !offline || state.remote_apm_deps.is_empty() {
+        return Ok(());
+    }
+    // `remote_apm_deps` holds field locators and safe hints only; redact again as a
+    // defense-in-depth measure so no credential can reach diagnostics.
+    let count = state.remote_apm_deps.len();
+    let message = redact_sensitive_text(&format!(
+        "--offline forbids {count} remote APM dependenc{} in `{}`: {}",
+        if count == 1 { "y" } else { "ies" },
+        state.path.display(),
+        state.remote_apm_deps.join(", ")
+    ));
+    Err(AppError::Operational {
+        command: command.to_owned(),
+        message: message.clone(),
+        diagnostics: vec![
+            Diagnostic::error(DiagnosticCode::OfflineRemoteDeps, message)
+                .with_path(&state.path)
+                .with_hint(
+                    "rerun with `--backend symlink`, or drop `--offline` to let `apm` fetch remote dependencies",
+                ),
+        ],
+    })
+}
+
+/// Scrub credentials from free text before it reaches errors, diagnostics, or JSON.
+///
+/// Pass 1 works on whitespace-separated tokens: URL userinfo (`://user:pass@` ->
+/// `://<redacted>@`), query strings (`?a=b` -> `?<redacted>`), `Bearer <credential>`, and
+/// well-known token prefixes anywhere in a token. Pass 2 is a structural key/value scan that
+/// ignores surrounding punctuation, so compact JSON (`{"token":"x"}`), spaced separators
+/// (`api_key = x`), quoted values, and values on the next line are all redacted.
+/// Whitespace is preserved.
+pub(crate) fn redact_sensitive_text(s: &str) -> String {
+    redact_key_values(&redact_tokens(s))
+}
+
+fn redact_tokens(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut redact_next = false;
     let mut rest = s;
@@ -768,9 +880,13 @@ fn redact_sensitive_text(s: &str) -> String {
             }
             continue;
         }
-        let (redacted, wants_next) = redact_token(token);
-        out.push_str(&redacted);
-        redact_next = wants_next;
+        // `Bearer` alone is unambiguous; `Basic`/`token` only count after an auth key (pass 2).
+        if bare_lower(token) == "bearer" {
+            out.push_str(token);
+            redact_next = true;
+            continue;
+        }
+        out.push_str(&redact_secret_prefixes(&redact_url_parts(token)));
     }
     out
 }
@@ -785,47 +901,154 @@ fn is_scheme_word(token: &str) -> bool {
     SENSITIVE_SCHEME_WORDS.contains(&bare_lower(token).as_str())
 }
 
-/// Redact one whitespace-free token; the flag asks the caller to redact the next token.
-fn redact_token(token: &str) -> (String, bool) {
-    let lower = bare_lower(token);
-    // `Bearer` alone is unambiguous; `Basic`/`token` only count after an auth key.
-    if lower == "bearer" {
-        return (token.to_owned(), true);
-    }
-    if SECRET_PREFIXES
-        .iter()
-        .any(|prefix| lower.starts_with(prefix))
-    {
-        return (REDACTED.to_owned(), false);
-    }
-    let token = redact_url_parts(token);
-    // `key=value` or `key:value` (but not a `scheme://` separator).
-    if let Some(sep) = token.find(['=', ':'])
-        && !token[sep..].starts_with("://")
-    {
-        let key = token[..sep]
-            .trim_start_matches(['-', '"', '\''])
-            .trim_end_matches(['"', '\''])
-            .to_ascii_lowercase();
-        // Only identifier-like keys count, so a path such as `/home/author/x:` never matches.
-        let identifier = !key.is_empty()
-            && key
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
-        if identifier
-            && SENSITIVE_KEY_FRAGMENTS
+/// Replace every well-known credential (`ghp_...`, `glpat-...`) that starts at a word boundary.
+fn redact_secret_prefixes(token: &str) -> String {
+    let lower = token.to_ascii_lowercase();
+    let bytes = token.as_bytes();
+    let mut out = String::with_capacity(token.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        let at_boundary = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let matched = at_boundary
+            && SECRET_PREFIXES
                 .iter()
-                .any(|fragment| key.contains(fragment))
-        {
-            let value = &token[sep + 1..];
-            return if value.is_empty() {
-                (token, true)
+                .any(|prefix| lower[idx..].starts_with(prefix));
+        if matched {
+            let mut end = idx;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'_' | b'-'))
+            {
+                end += 1;
+            }
+            out.push_str(REDACTED);
+            idx = end;
+            continue;
+        }
+        // Copy one full UTF-8 character.
+        let ch_len = token[idx..].chars().next().map_or(1, char::len_utf8);
+        out.push_str(&token[idx..idx + ch_len]);
+        idx += ch_len;
+    }
+    out
+}
+
+const fn is_key_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')
+}
+
+fn is_sensitive_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    SENSITIVE_KEY_FRAGMENTS
+        .iter()
+        .any(|fragment| lower.contains(fragment))
+}
+
+/// Pass 2: redact the value of every `<sensitive key> [quote] [space] (= | :) [space] value`.
+fn redact_key_values(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let len = chars.len();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < len {
+        if !is_key_char(chars[i]) {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < len && is_key_char(chars[i]) {
+            i += 1;
+        }
+        out.extend(&chars[start..i]);
+        // A path component such as `/home/author:` is never a key.
+        let after_path_sep = start > 0 && matches!(chars[start - 1], '/' | '\\');
+        let key: String = chars[start..i].iter().collect();
+        if after_path_sep || !is_sensitive_key(&key) {
+            continue;
+        }
+        let mut sep = i;
+        if sep < len && matches!(chars[sep], '"' | '\'') {
+            sep += 1;
+        }
+        while sep < len && matches!(chars[sep], ' ' | '\t') {
+            sep += 1;
+        }
+        if sep >= len || !matches!(chars[sep], '=' | ':') {
+            continue;
+        }
+        let next = chars.get(sep + 1).copied();
+        // `scheme://` and `path::item` are not key/value separators.
+        if chars[sep] == ':' && matches!(next, Some('/' | ':')) {
+            continue;
+        }
+        out.extend(&chars[i..=sep]);
+        i = redact_value(&chars, sep + 1, &mut out);
+    }
+    out
+}
+
+/// Emit `chars[start..]` up to the end of one value with the value redacted; return the new index.
+fn redact_value(chars: &[char], start: usize, out: &mut String) -> usize {
+    let len = chars.len();
+    // A value may start on the next line (`password:\n  value`).
+    let mut k = start;
+    while k < len && chars[k].is_whitespace() {
+        k += 1;
+    }
+    out.extend(&chars[start..k]);
+    if k >= len {
+        return k;
+    }
+    match chars[k] {
+        // Nested structures: their own keys are scanned on the next iterations.
+        '{' | '[' => return k,
+        quote @ ('"' | '\'') => {
+            let mut m = k + 1;
+            while m < len && chars[m] != quote && chars[m] != '\n' {
+                if chars[m] == '\\' {
+                    m += 1;
+                }
+                m += 1;
+            }
+            out.push_str(REDACTED);
+            // Unterminated quotes redact to the end of the line.
+            return if m < len && chars[m] == quote {
+                m + 1
             } else {
-                (format!("{}{REDACTED}", &token[..=sep]), false)
+                m.min(len)
             };
         }
+        _ => {}
     }
-    (token, false)
+    // `Authorization: Bearer <x>` / `Basic <x>` / `token <x>`: keep the scheme word.
+    let mut word_end = k;
+    while word_end < len && chars[word_end].is_ascii_alphabetic() {
+        word_end += 1;
+    }
+    let word: String = chars[k..word_end].iter().collect();
+    if SENSITIVE_SCHEME_WORDS.contains(&word.to_ascii_lowercase().as_str())
+        && word_end < len
+        && matches!(chars[word_end], ' ' | '\t')
+    {
+        let mut m = word_end;
+        while m < len && matches!(chars[m], ' ' | '\t') {
+            m += 1;
+        }
+        out.extend(&chars[k..m]);
+        // The credential itself may be quoted or unquoted.
+        return redact_value(chars, m, out);
+    }
+    let mut m = k;
+    while m < len
+        && !chars[m].is_whitespace()
+        && !matches!(chars[m], ',' | ';' | '}' | ']' | ')' | '"' | '\'')
+    {
+        m += 1;
+    }
+    if m > k {
+        out.push_str(REDACTED);
+    }
+    m
 }
 
 /// Redact URL userinfo and every query string inside one whitespace-free token.
@@ -1477,6 +1700,140 @@ dependencies:
         for (input, expected) in cases {
             assert_eq!(redact_sensitive_text(input), expected, "input {input:?}");
         }
+    }
+
+    #[test]
+    fn redact_sensitive_text_scrubs_compact_json_and_multiline_values() {
+        // R8-04: every value below is an inert marker; none may survive redaction.
+        let cases = [
+            (r#"{"token":"inert-marker"}"#, r#"{"token":<redacted>}"#),
+            (
+                r#"{"api_key": "inert-marker"}"#,
+                r#"{"api_key": <redacted>}"#,
+            ),
+            ("{'secret':'inert-marker'}", "{'secret':<redacted>}"),
+            (
+                r#"[{"password":inert-marker}]"#,
+                r#"[{"password":<redacted>}]"#,
+            ),
+            ("API_KEY = inert-marker ok", "API_KEY = <redacted> ok"),
+            ("(auth=inert-marker)", "(auth=<redacted>)"),
+            ("x leaked:ghp_inertmarker1234", "x leaked:<redacted>"),
+            (
+                r#"{"Authorization":"Bearer inert-marker"}"#,
+                r#"{"Authorization":<redacted>}"#,
+            ),
+            (
+                "Authorization: Basic \"inert-marker\"",
+                "Authorization: Basic <redacted>",
+            ),
+            ("see /home/author: done", "see /home/author: done"),
+            ("token expired; retry", "token expired; retry"),
+            ("crate::token::parse failed", "crate::token::parse failed"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(redact_sensitive_text(input), expected, "input {input:?}");
+        }
+
+        let multiline = "{\n  \"token\":\n    \"inert-marker-1\",\n  \"nested\": {\"client_secret\":\"inert-marker-2\"}\n}\npassword:\n  inert-marker-3\nAuthorization: Bearer inert-marker-4\napi-key=inert-marker-5\n";
+        let redacted = redact_sensitive_text(multiline);
+        assert!(!redacted.contains("inert-marker"), "leaked: {redacted}");
+        assert_eq!(redacted.matches(REDACTED).count(), 5, "{redacted}");
+        assert_eq!(redacted.lines().count(), multiline.lines().count());
+    }
+
+    #[test]
+    fn probe_path_only_never_spawns_apm() -> TestResult {
+        let tmp = TempDir::new()?;
+        let root = fs::canonicalize(tmp.path())?;
+        let log = root.join("spawned.log");
+        let script = format!(
+            "#!/bin/sh\necho spawned >> '{}'\necho 'apm 1.0'\n",
+            log.display()
+        );
+        let primary = write_stub(&root.join("a"), &script)?;
+        let shadowed = write_stub(&root.join("b"), &script)?;
+        let env = MapEnv::new().with(
+            "PATH",
+            std::env::join_paths([root.join("a"), root.join("b")])?,
+        );
+        let info = ApmBackend::probe_path_only(&env);
+        assert!(info.available);
+        assert_eq!(info.path, Some(primary));
+        assert_eq!(info.version, None);
+        assert_eq!(info.shadowed_paths, vec![shadowed]);
+        assert!(!log.exists(), "path-only probe must never spawn `apm`");
+        assert_eq!(ApmBackend::probe(&env)?.version.as_deref(), Some("apm 1.0"));
+        assert!(log.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn prune_fails_closed_when_lock_or_modules_still_record_undeclared_package() -> TestResult {
+        // R8-07: `apm.yml` lost the declaration, but the lockfile or `_local` module remains.
+        let fx = fixture()?;
+        let pkg = fx
+            .paths
+            .brew_prefix
+            .join("opt/demo-skills/share/demo-skills");
+        let apm_dir = fx.paths.user_apm_dir();
+        let other = "targets: [claude]\ndependencies:\n  apm:\n    - ./other\n";
+        let run_prune = |fx: &Fixture| {
+            fx.backend.apply_phase(
+                &fx.paths,
+                ActionPhase::PruneApm,
+                &[prune(&pkg, Scope::User)],
+                false,
+            )
+        };
+
+        // A deployed `_local/<basename>` module keeps ownership (manifest present or missing).
+        write_user_manifest(&fx, other)?;
+        let module = apm_dir.join("apm_modules/_local/demo-skills");
+        fs::create_dir_all(&module)?;
+        match run_prune(&fx) {
+            Err(AppError::Apm(message)) => {
+                assert!(message.contains("inconsistent APM state"), "{message}");
+                assert!(
+                    message.contains("apm_modules/_local/demo-skills"),
+                    "{message}"
+                );
+            }
+            other => return Err(format!("expected AppError::Apm, got {other:?}").into()),
+        }
+        fs::remove_file(fx.paths.user_apm_manifest())?;
+        assert!(matches!(run_prune(&fx), Err(AppError::Apm(_))));
+        fs::remove_dir_all(apm_dir.join("apm_modules"))?;
+
+        // A lockfile entry keeps ownership too.
+        write_user_manifest(&fx, other)?;
+        let lock = apm_dir.join("apm.lock.yaml");
+        fs::write(
+            &lock,
+            "dependencies:\n  - path: apm_modules/_local/demo-skills\n",
+        )?;
+        match run_prune(&fx) {
+            Err(AppError::Apm(message)) => assert!(message.contains("apm.lock.yaml"), "{message}"),
+            other => return Err(format!("expected AppError::Apm, got {other:?}").into()),
+        }
+        fs::write(
+            &lock,
+            format!("dependencies:\n  - source: {}\n", pkg.display()),
+        )?;
+        assert!(matches!(run_prune(&fx), Err(AppError::Apm(_))));
+
+        // A lockfile that only names a longer sibling confirms absence: skip.
+        fs::write(
+            &lock,
+            "dependencies:\n  - path: apm_modules/_local/demo-skills-extra\n",
+        )?;
+        let results = run_prune(&fx)?;
+        assert_eq!(results[0].status, ActionStatus::Skipped);
+        assert!(
+            calls(&fx.log)?.is_empty(),
+            "inconsistent state must not spawn apm"
+        );
+        Ok(())
     }
 
     #[test]

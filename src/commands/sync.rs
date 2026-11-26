@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
+use crate::backend::apm::ensure_offline_manifest_safe;
 use crate::backend::{
     ActionPhase, ActionResult, ActionStatus, ApmBackend, ApmProbeInfo, ApplyReport, ExecutionPlan,
     HybridPlanner, PlanInput, PlanSummary, SkillBackend, SymlinkBackend, SyncAction,
@@ -69,55 +70,37 @@ pub fn run(ctx: &AppContext, args: &SyncArgs) -> Result<CommandReport, AppError>
     let remove_targets = apm_target_names(&ctx.registry, &args.remove_target, "--remove-target")?;
 
     let apm_status = detect_apm(&ctx.env, config.backend, dry_run)?;
-    let request = TargetResolveRequest {
-        scope: config.scope,
-        backend: config.backend,
-        requested_targets: config.targets.clone(),
-        all_detected: config.all_detected,
-        legacy_skill_paths: config.legacy_skill_paths,
-        antigravity_ide: config.antigravity_ide,
+    let sources = SyncSources {
+        ctx,
+        config: &config,
         allow_symlink_fallback: args.allow_symlink_fallback,
         apm_available: apm_status.available,
     };
-    let resolved = ctx
-        .registry
-        .resolve_targets(&ctx.paths, &ctx.env, &request)?;
-
-    let discovery_opts = DiscoveryOptions {
-        tap: config.tap.clone(),
-        include_generic: config.include_generic,
-        include_contributor: config.contributor,
-        include_passive_assets: false,
-        // Live sync always hashes so the ledger records accurate digests for audit/status.
-        compute_hashes: config.dedupe_identical || !dry_run,
-        only_formulae: config.formulae.clone(),
-        exclude_formulae: config.exclude.clone(),
-    };
-    let discovery = discover_tap_formulae(&ctx.paths, &discovery_opts)?;
-
-    let planning_input = PlanningInput {
-        ctx,
-        config: &config,
-        resolved: &resolved,
-        discovery: &discovery,
+    let planning_args = PlanningArgs {
         set_targets: &set_targets,
         remove_targets: &remove_targets,
     };
 
     // Live runs first plan against an unlocked, read-only ledger snapshot, so a fail-closed
-    // preflight or planning error never creates the state directory or the `.lock` file.
+    // preflight, offline, or planning error never creates the state directory or `.lock` file.
     if !dry_run {
+        let (resolved, discovery) = sources.load()?;
         let scope = config.scope;
         let snapshot_path = Ledger::ledger_path(&ctx.paths, scope);
         let project_root = (scope == Scope::Project).then_some(ctx.paths.project_dir.as_path());
         let snapshot = read_ledger_for_scope(&snapshot_path, scope, project_root)?;
-        plan_against_ledger(&planning_input, snapshot.as_ref())?;
+        let input = planning_args.input(ctx, &config, &resolved, &discovery);
+        plan_against_ledger(&input, snapshot.as_ref())?;
     }
 
     // Live runs hold the ledger lock from the authoritative ledger re-read until after the
     // ledger write, and re-plan under the lock so a concurrent writer cannot cause TOCTOU drift.
     let mut access = LedgerAccess::open(ctx)?;
-    // Fails closed with `PreflightBlocked` before any mutation or cache synthesis.
+    // R8-10: refresh source inventory, hashes, and routing under the lock so the locked pass
+    // never reuses discovery taken while a concurrent writer (or `brew upgrade`) was active.
+    let (resolved, discovery) = sources.load()?;
+    let planning_input = planning_args.input(ctx, &config, &resolved, &discovery);
+    // Fails closed with `PreflightBlocked` / `OfflineRemoteDeps` before any mutation.
     let SyncPlanning {
         target_update_override,
         transitioning,
@@ -126,11 +109,13 @@ pub fn run(ctx: &AppContext, args: &SyncArgs) -> Result<CommandReport, AppError>
     } = plan_against_ledger(&planning_input, access.ledger.as_ref())?;
 
     let apm = apm_backend_for(ctx, &plan.actions, apm_status.path.clone())?;
+    // R8-12: publish the subset-filtered Phase 1 packages before ANY phase runs, so the bare
+    // narrowing `apm install` in `ReconcileApmTargets` already sees the current selection.
+    if !dry_run {
+        materialize_phase1_cache(&ctx.paths, &plan.actions, &discovery, &preflight)?;
+    }
     let mut results = Vec::new();
     for phase in SYNC_PHASES {
-        if phase == ActionPhase::InstallApm && !dry_run {
-            materialize_phase1_cache(&ctx.paths, &plan.actions, &discovery, &preflight)?;
-        }
         run_phase(
             &ctx.paths,
             &apm,
@@ -204,6 +189,76 @@ pub fn run(ctx: &AppContext, args: &SyncArgs) -> Result<CommandReport, AppError>
     Ok(report)
 }
 
+/// Inputs for re-reading targets and the Homebrew source inventory (once per planning pass).
+struct SyncSources<'a> {
+    ctx: &'a AppContext,
+    config: &'a EffectiveConfig,
+    allow_symlink_fallback: bool,
+    apm_available: bool,
+}
+
+impl SyncSources<'_> {
+    /// Resolve targets and discover tap formulae (read-only; never spawns `apm`).
+    fn load(&self) -> Result<(ResolvedTargets, DiscoveryResult), AppError> {
+        let SyncSources {
+            ctx,
+            config,
+            allow_symlink_fallback,
+            apm_available,
+        } = *self;
+        let request = TargetResolveRequest {
+            scope: config.scope,
+            backend: config.backend,
+            requested_targets: config.targets.clone(),
+            all_detected: config.all_detected,
+            legacy_skill_paths: config.legacy_skill_paths,
+            antigravity_ide: config.antigravity_ide,
+            allow_symlink_fallback,
+            apm_available,
+        };
+        let resolved = ctx
+            .registry
+            .resolve_targets(&ctx.paths, &ctx.env, &request)?;
+        let discovery_opts = DiscoveryOptions {
+            tap: config.tap.clone(),
+            include_generic: config.include_generic,
+            include_contributor: config.contributor,
+            include_passive_assets: false,
+            // Live sync always hashes so the ledger records accurate digests for audit/status.
+            compute_hashes: config.dedupe_identical || !config.dry_run,
+            only_formulae: config.formulae.clone(),
+            exclude_formulae: config.exclude.clone(),
+        };
+        let discovery = discover_tap_formulae(&ctx.paths, &discovery_opts)?;
+        Ok((resolved, discovery))
+    }
+}
+
+/// Validated `--set-targets` / `--remove-target` names shared by both planning passes.
+struct PlanningArgs<'a> {
+    set_targets: &'a [String],
+    remove_targets: &'a [String],
+}
+
+impl<'a> PlanningArgs<'a> {
+    fn input(
+        &self,
+        ctx: &'a AppContext,
+        config: &'a EffectiveConfig,
+        resolved: &'a ResolvedTargets,
+        discovery: &'a DiscoveryResult,
+    ) -> PlanningInput<'a> {
+        PlanningInput {
+            ctx,
+            config,
+            resolved,
+            discovery,
+            set_targets: self.set_targets,
+            remove_targets: self.remove_targets,
+        }
+    }
+}
+
 /// Ledger-independent inputs shared by the unlocked pre-check and the locked re-plan.
 #[derive(Clone, Copy)]
 struct PlanningInput<'a> {
@@ -269,6 +324,13 @@ fn plan_against_ledger(
         apm_manifest: Some(&apm_manifest),
         target_update_override: target_update_override.clone(),
     })?;
+
+    // R8-06: `--offline` with remote APM dependencies fails closed during BOTH planning passes,
+    // i.e. before the ledger lock exists and before `CleanupHomebrewSymlinks` can unlink
+    // anything. This also covers prune-only plans, which the planner's own guard omits.
+    if plan.actions.iter().any(is_apm_action) {
+        ensure_offline_manifest_safe(config.offline, &apm_manifest, "sync")?;
+    }
 
     Ok(SyncPlanning {
         target_update_override,
@@ -537,6 +599,16 @@ impl LedgerAccess {
     }
 }
 
+/// True for actions executed by the OpenAPM backend.
+const fn is_apm_action(action: &SyncAction) -> bool {
+    matches!(
+        action,
+        SyncAction::PruneApmPackage { .. }
+            | SyncAction::ReconcileApmManifest { .. }
+            | SyncAction::InstallApmPackages { .. }
+    )
+}
+
 /// Build the APM backend; live runs that schedule APM work require a probed absolute `apm` path.
 pub(crate) fn apm_backend_for(
     ctx: &AppContext,
@@ -544,14 +616,7 @@ pub(crate) fn apm_backend_for(
     known_path: Option<PathBuf>,
 ) -> Result<ApmBackend, AppError> {
     let offline = ctx.config.offline;
-    let needs_apm = actions.iter().any(|action| {
-        matches!(
-            action,
-            SyncAction::PruneApmPackage { .. }
-                | SyncAction::ReconcileApmManifest { .. }
-                | SyncAction::InstallApmPackages { .. }
-        )
-    });
+    let needs_apm = actions.iter().any(is_apm_action);
     if ctx.config.dry_run || !needs_apm {
         return Ok(ApmBackend {
             binary_path: None,
@@ -1092,6 +1157,215 @@ mod tests {
             Some(TargetUpdateMode::Replace(vec!["codex".to_owned()]))
         );
         assert_eq!(target_update_override(&[], &[], &manifest, &[]), None);
+        Ok(())
+    }
+
+    fn is_offline_error(result: &Result<CommandReport, AppError>) -> bool {
+        matches!(
+            result,
+            Err(AppError::Operational { diagnostics, .. })
+                if diagnostics.iter().any(|d| d.code == DiagnosticCode::OfflineRemoteDeps)
+        )
+    }
+
+    fn non_probe_calls(log: &Path) -> Vec<String> {
+        read_log(log)
+            .lines()
+            .filter(|line| *line != "--version")
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn offline_remote_deps_fail_closed_before_lock_and_teardown() -> TestResult {
+        // R8-06 (a): an APM-routed target would first clean up a working Homebrew symlink.
+        let tmp = TempDir::new()?;
+        let root = fs::canonicalize(tmp.path())?;
+        let mut ctx = context(&root)?;
+        ctx.config.targets = vec!["claude".to_owned()];
+        let pkgshare = formula_dir(&root, "alpha")?;
+        skill(&pkgshare.join("skills/alpha-skill"), "# alpha")?;
+        executable(&root.join("bin/claude"), "#!/bin/sh\nexit 0\n")?;
+        let log = stub_apm(&root)?;
+        ctx.config.backend = BackendChoice::Symlink;
+        run(&ctx, &SyncArgs::default())?;
+        let link = root.join("home/.claude/skills/alpha-skill");
+        let link_target = fs::read_link(&link)?;
+
+        let manifest = ctx.paths.user_apm_manifest();
+        fs::create_dir_all(ctx.paths.user_apm_dir())?;
+        let remote = "name: user\ntargets: [claude]\ndependencies:\n  apm:\n    - https://example.com/org/repo\n";
+        fs::write(&manifest, remote)?;
+        fs::remove_file(ctx.paths.ledger_lock_file())?;
+        ctx.config.backend = BackendChoice::Apm;
+        ctx.config.offline = true;
+        let result = run(&ctx, &SyncArgs::default());
+        assert!(is_offline_error(&result), "got {result:?}");
+        assert_eq!(
+            fs::read_link(&link)?,
+            link_target,
+            "cleanup ran before guard"
+        );
+        assert!(!ctx.paths.ledger_lock_file().exists(), "lock created");
+        assert!(non_probe_calls(&log).is_empty());
+        assert_eq!(fs::read_to_string(&manifest)?, remote);
+
+        // R8-06 (b): a prune-only APM transition (no reconcile, zero install workload).
+        let tmp = TempDir::new()?;
+        let root = fs::canonicalize(tmp.path())?;
+        let mut ctx = context(&root)?;
+        fs::create_dir_all(root.join("home"))?;
+        let native = formula_dir(&root, "alpha")?.join("apm/alpha");
+        skill(&native.join("skills/alpha-skill"), "# alpha")?;
+        fs::write(native.join("apm.yml"), "name: alpha\nversion: 1.0.0\n")?;
+        executable(&root.join("bin/codex"), "#!/bin/sh\nexit 0\n")?;
+        let log = stub_apm(&root)?;
+        run(&ctx, &SyncArgs::default())?;
+        let manifest = ctx.paths.user_apm_manifest();
+        let remote = format!(
+            "name: user\ndependencies:\n  apm:\n    - {}\n    - https://example.com/org/repo\n",
+            native.display()
+        );
+        fs::write(&manifest, &remote)?;
+        fs::remove_file(ctx.paths.ledger_lock_file())?;
+        fs::write(&log, "")?;
+        let ledger_path = Ledger::ledger_path(&ctx.paths, Scope::User);
+        let ledger_before = fs::read(&ledger_path)?;
+        ctx.config.legacy_skill_paths = true;
+        ctx.config.offline = true;
+        for dry_run in [true, false] {
+            ctx.config.dry_run = dry_run;
+            let result = run(&ctx, &SyncArgs::default());
+            assert!(is_offline_error(&result), "dry_run={dry_run}: {result:?}");
+        }
+        assert!(!ctx.paths.ledger_lock_file().exists(), "lock created");
+        assert!(non_probe_calls(&log).is_empty(), "{}", read_log(&log));
+        assert!(!root.join("home/.codex/skills/alpha-skill").exists());
+        assert_eq!(fs::read(&ledger_path)?, ledger_before);
+        assert_eq!(fs::read_to_string(&manifest)?, remote);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn locked_pass_refreshes_discovery_and_hashes_after_waiting_for_lock() -> TestResult {
+        // R8-10: the skill changes while sync waits for the ledger lock.
+        let tmp = TempDir::new()?;
+        let root = fs::canonicalize(tmp.path())?;
+        let ctx = context(&root)?;
+        let skill_dir = formula_dir(&root, "alpha")?.join("skills/alpha-skill");
+        skill(&skill_dir, "# before upgrade")?;
+        executable(&root.join("bin/claude"), "#!/bin/sh\nexit 0\n")?;
+
+        let held = LedgerLock::acquire(&ctx.paths)?;
+        let worker_root = root.clone();
+        let worker = std::thread::spawn(move || -> Result<bool, String> {
+            let mut ctx = context(&worker_root).map_err(|e| e.to_string())?;
+            ctx.config.backend = BackendChoice::Symlink;
+            ctx.config.targets = vec!["claude".to_owned()];
+            let report = run(&ctx, &SyncArgs::default()).map_err(|e| e.to_string())?;
+            Ok(report.data["apply"]["ledger_updated"] == true)
+        });
+        // Let the worker finish its unlocked pass and block on the lock.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        skill(&skill_dir, "# after upgrade, new bytes")?;
+        drop(held);
+        let updated = worker.join().map_err(|_| "worker panicked")??;
+        assert!(updated);
+
+        let ledger_path = Ledger::ledger_path(&ctx.paths, Scope::User);
+        let ledger = read_ledger_unlocked(&ledger_path)?.ok_or("ledger")?;
+        let record = ledger
+            .entries
+            .get("alpha")
+            .and_then(|entry| entry.skills.get("alpha-skill"))
+            .ok_or("skill record")?;
+        assert_eq!(
+            record.sha256,
+            crate::discovery::hash_skill_tree(&skill_dir)?,
+            "locked pass recorded a stale pre-lock digest"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn narrowing_install_sees_current_phase1_selection() -> TestResult {
+        // R8-12: the bare narrowing `apm install` must not read the previous cache selection.
+        let tmp = TempDir::new()?;
+        let root = fs::canonicalize(tmp.path())?;
+        let mut ctx = context(&root)?;
+        fs::create_dir_all(root.join("home"))?;
+        let beta = formula_dir(&root, "beta")?;
+        skill(&beta.join("skills/beta-skill"), "# beta")?;
+        skill(&beta.join("skills/setup"), "# generic")?;
+        executable(&root.join("bin/claude"), "#!/bin/sh\nexit 0\n")?;
+        executable(&root.join("bin/codex"), "#!/bin/sh\nexit 0\n")?;
+        let log = root.join("apm.log");
+        let generic = ctx
+            .paths
+            .phase1_packages_cache_dir()
+            .join("beta/skills/setup");
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+if [ "$1" = "install" ]; then
+  if [ -e '{generic}' ]; then echo "saw-generic: $*" >> '{log}'; fi
+fi
+if [ "$1" = "install" ] && [ "$2" = "-g" ] && [ $# -gt 2 ]; then
+  shift 2
+  deps=""
+  targets=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --target) targets="$2"; shift 2 ;;
+      *) deps="$deps $1"; shift ;;
+    esac
+  done
+  manifest="$HOME/.apm/apm.yml"
+  if [ ! -f "$manifest" ]; then
+    mkdir -p "$HOME/.apm"
+    {{
+      echo "name: user"
+      echo "targets: [$targets]"
+      echo "dependencies:"
+      echo "  apm:"
+      for dep in $deps; do echo "    - $dep"; done
+    }} > "$manifest"
+  fi
+fi
+exit 0
+"#,
+            log = log.display(),
+            generic = generic.display()
+        );
+        executable(&root.join("bin/apm"), &script)?;
+
+        ctx.config.include_generic = true;
+        ctx.config.targets = vec!["claude".to_owned(), "codex".to_owned()];
+        run(&ctx, &SyncArgs::default())?;
+        assert!(generic.join("SKILL.md").is_file());
+        assert!(read_log(&log).contains("--target claude,codex"));
+
+        fs::write(&log, "")?;
+        ctx.config.include_generic = false;
+        ctx.config.targets = vec!["claude".to_owned()];
+        let narrow = SyncArgs {
+            remove_target: vec!["codex".to_owned()],
+            ..SyncArgs::default()
+        };
+        let report = run(&ctx, &narrow)?;
+        assert_eq!(report.effective_exit_code(false), ExitCode::Ok);
+        let calls = read_log(&log);
+        assert!(
+            calls.lines().any(|line| line == "install -g"),
+            "expected a bare narrowing install: {calls}"
+        );
+        assert!(
+            !calls.contains("saw-generic"),
+            "an install read the stale selection: {calls}"
+        );
+        assert!(!generic.exists());
         Ok(())
     }
 }

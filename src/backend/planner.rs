@@ -7,7 +7,10 @@ use sha2::{Digest, Sha256};
 
 use crate::backend::{ActionPhase, ExecutionPlan, PlanSummary, SyncAction};
 use crate::config::EffectiveConfig;
-use crate::discovery::{DiscoveredFormula, DiscoveryResult, PackageFormat, SkillBundle};
+use crate::discovery::{
+    DiscoveredFormula, DiscoveryResult, PackageFormat, SkillBundle, read_install_receipt,
+    receipt_tap,
+};
 use crate::error::{AppError, Diagnostic, DiagnosticCode, Severity};
 use crate::ledger::{
     BackendKind, LEDGER_SCHEMA_VERSION, Ledger, LedgerEntry, LedgerOptions, LedgerSourceKind,
@@ -16,6 +19,7 @@ use crate::ledger::{
 use crate::paths::AppPaths;
 use crate::preflight::{
     DestOrigin, FileIdentity, PreflightReport, capture_file_identity, classify_destination,
+    resolve_with_missing_suffix,
 };
 use crate::targets::{HarnessId, ResolvedTargets, RoutingBackend, RoutingDecision, Scope};
 use crate::yaml_edit::{ApmManifestState, TargetUpdateMode};
@@ -73,6 +77,21 @@ impl HybridPlanner {
                 count: error_count.max(1),
                 diagnostics,
             });
+        }
+
+        if let Some(ledger) = input.ledger {
+            for formula_name in ledger.entries.keys() {
+                if formula_in_scope(input.config, formula_name)
+                    && !input.discovery.formulae.contains_key(formula_name)
+                {
+                    confirm_formula_uninstalled_from_tap(
+                        input.paths,
+                        formula_name,
+                        active_tap(input.config, input.discovery),
+                        "sync",
+                    )?;
+                }
+            }
         }
 
         // 1. Collect winning selected skills grouped by formula name.
@@ -175,6 +194,45 @@ impl HybridPlanner {
             candidate_apm_formulae
         };
 
+        let narrowed = previous_targets
+            .iter()
+            .any(|target| !desired_apm_targets.contains(target));
+        let reconcile_apm_manifest = manifest_exists && desired_apm_targets != previous_targets;
+        if input.config.offline
+            && (reconcile_apm_manifest || !zero_apm_workload)
+            && let Some(manifest) = input.apm_manifest
+            && !manifest.remote_apm_deps.is_empty()
+        {
+            let count = manifest.remote_apm_deps.len();
+            let mut message =
+                format!("--offline blocks APM actions with remote dependencies ({count})");
+            let sections: Vec<_> = [
+                "dependencies.apm",
+                "devDependencies.apm",
+                "dev_dependencies.apm",
+            ]
+            .into_iter()
+            .filter(|section| {
+                manifest
+                    .remote_apm_deps
+                    .iter()
+                    .any(|dep| dep.starts_with(*section))
+            })
+            .collect();
+            if !sections.is_empty() {
+                message.push_str(" in ");
+                message.push_str(&sections.join(", "));
+            }
+            return Err(AppError::Operational {
+                command: "sync".to_owned(),
+                message: message.clone(),
+                diagnostics: vec![
+                    Diagnostic::error(DiagnosticCode::OfflineRemoteDeps, message)
+                        .with_path(&manifest.path),
+                ],
+            });
+        }
+
         let mut actions = Vec::new();
         let mut summary = PlanSummary::default();
 
@@ -199,10 +257,12 @@ impl HybridPlanner {
             summary.planned_homebrew_symlink_cleanups += 1;
         }
 
-        // Phase 2: Prune stale, uninstalled, excluded, migrated, or transitioned APM entries FIRST.
+        // Phase 2: Prune stale, uninstalled, migrated, or transitioned APM entries in scope.
         if let Some(prev_ledger) = input.ledger {
             for (formula_name, prev_entry) in &prev_ledger.entries {
-                if prev_entry.backend != BackendKind::Apm {
+                if prev_entry.backend != BackendKind::Apm
+                    || !formula_in_scope(input.config, formula_name)
+                {
                     continue;
                 }
                 let prune_reason = if zero_apm_workload {
@@ -239,10 +299,7 @@ impl HybridPlanner {
         }
 
         // Phase 3: Reconcile `apm.yml` `targets:` (and narrow APM dirs BEFORE creating symlinks).
-        let narrowed = previous_targets
-            .iter()
-            .any(|target| !desired_apm_targets.contains(target));
-        if manifest_exists && (desired_apm_targets != previous_targets || narrowed) {
+        if reconcile_apm_manifest {
             let trigger_target_narrowing_install = narrowed && !zero_apm_workload;
             actions.push(SyncAction::ReconcileApmManifest {
                 phase: ActionPhase::ReconcileApmTargets,
@@ -295,7 +352,10 @@ impl HybridPlanner {
         // Phase 5: Prune stale ledger-tracked symlinks no longer desired (excluding Phase 1 cleanups).
         let mut pruned_symlink_paths = BTreeSet::new();
         if let Some(prev_ledger) = input.ledger {
-            for prev_entry in prev_ledger.entries.values() {
+            for (formula_name, prev_entry) in &prev_ledger.entries {
+                if !formula_in_scope(input.config, formula_name) {
+                    continue;
+                }
                 for (skill_name, skill_record) in &prev_entry.skills {
                     for dep in &skill_record.deployments {
                         if dep.backend != BackendKind::Symlink {
@@ -309,11 +369,10 @@ impl HybridPlanner {
                         if pruned_symlink_paths.insert(dep.path.clone())
                             && let Some(expected_identity) = verified_prune_symlink_identity(
                                 input.paths,
-                                &dep.path,
+                                dep,
                                 prev_ledger,
                                 &prev_entry.formula,
                                 skill_name,
-                                dep.target,
                             )?
                         {
                             actions.push(SyncAction::PruneSymlink {
@@ -407,12 +466,6 @@ impl HybridPlanner {
             });
         }
 
-        let active_tap = if discovery.tap.is_empty() {
-            config.tap.as_str()
-        } else {
-            discovery.tap.as_str()
-        };
-
         let mut actions = Vec::new();
         let mut summary = PlanSummary::default();
 
@@ -422,17 +475,19 @@ impl HybridPlanner {
 
             let mut pruned_symlink_paths = BTreeSet::new();
             for (formula_name, entry) in &prev_ledger.entries {
-                let in_filter_scope = (config.formulae.is_empty()
-                    || config.formulae.iter().any(|f| f == formula_name))
-                    && !config.exclude.iter().any(|f| f == formula_name);
-                if !in_filter_scope {
+                if !formula_in_scope(config, formula_name) {
                     updated.entries.insert(formula_name.clone(), entry.clone());
                     summary.unchanged += 1;
                     continue;
                 }
 
                 if !discovery.formulae.contains_key(formula_name) {
-                    confirm_formula_uninstalled_from_tap(paths, formula_name, active_tap)?;
+                    confirm_formula_uninstalled_from_tap(
+                        paths,
+                        formula_name,
+                        active_tap(config, discovery),
+                        "prune",
+                    )?;
                     diagnostics.push(
                         Diagnostic::info(
                             DiagnosticCode::OrphanLedgerEntry,
@@ -456,11 +511,10 @@ impl HybridPlanner {
                                 && pruned_symlink_paths.insert(dep.path.clone())
                                 && let Some(expected_identity) = verified_prune_symlink_identity(
                                     paths,
-                                    &dep.path,
+                                    dep,
                                     prev_ledger,
                                     &entry.formula,
                                     skill_name,
-                                    dep.target,
                                 )?
                             {
                                 actions.push(SyncAction::PruneSymlink {
@@ -488,11 +542,10 @@ impl HybridPlanner {
                             if pruned_symlink_paths.insert(dep.path.clone())
                                 && let Some(expected_identity) = verified_prune_symlink_identity(
                                     paths,
-                                    &dep.path,
+                                    dep,
                                     prev_ledger,
                                     &entry.formula,
                                     skill_name,
-                                    dep.target,
                                 )?
                             {
                                 actions.push(SyncAction::PruneSymlink {
@@ -623,11 +676,10 @@ impl HybridPlanner {
                             && pruned_symlink_paths.insert(dep.path.clone())
                             && let Some(expected_identity) = verified_prune_symlink_identity(
                                 paths,
-                                &dep.path,
+                                dep,
                                 prev_ledger,
                                 &entry.formula,
                                 skill_name,
-                                dep.target,
                             )?
                         {
                             actions.push(SyncAction::PruneSymlink {
@@ -744,6 +796,19 @@ fn native_package_has_unselected_skills_on_disk(
     false
 }
 
+fn formula_in_scope(config: &EffectiveConfig, formula: &str) -> bool {
+    (config.formulae.is_empty() || config.formulae.iter().any(|name| name == formula))
+        && !config.exclude.iter().any(|name| name == formula)
+}
+
+fn active_tap<'a>(config: &'a EffectiveConfig, discovery: &'a DiscoveryResult) -> &'a str {
+    if discovery.tap.is_empty() {
+        &config.tap
+    } else {
+        &discovery.tap
+    }
+}
+
 /// Confirm positive evidence that `formula_name` is no longer installed from `active_tap`:
 /// either `<brew_prefix>/opt/<formula>` does not exist on disk, OR its `INSTALL_RECEIPT.json`
 /// genuinely belongs to a different tap.
@@ -751,12 +816,13 @@ fn confirm_formula_uninstalled_from_tap(
     paths: &AppPaths,
     formula_name: &str,
     active_tap: &str,
+    command: &str,
 ) -> Result<(), AppError> {
     let mut comps = Path::new(formula_name).components();
     let valid_name = matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none();
     if !valid_name {
         return Err(AppError::Operational {
-            command: "prune".to_owned(),
+            command: command.to_owned(),
             message: format!("refusing to prune invalid ledger formula name `{formula_name}`"),
             diagnostics: Vec::new(),
         });
@@ -770,49 +836,23 @@ fn confirm_formula_uninstalled_from_tap(
     }
 
     let receipt_path = opt_prefix.join("INSTALL_RECEIPT.json");
-    let raw = fs::read_to_string(&receipt_path).map_err(|err| AppError::Operational {
-        command: "prune".to_owned(),
+    let reason = match read_install_receipt(&receipt_path) {
+        Ok(Some(receipt)) => match receipt_tap(&receipt) {
+            Some(tap) if !tap.eq_ignore_ascii_case(active_tap) => return Ok(()),
+            Some(_) => "Homebrew installation receipt still identifies the active tap",
+            None => "Homebrew installation receipt is missing `source.tap`",
+        },
+        Ok(None) => "Homebrew installation receipt is missing",
+        Err(message) => message,
+    };
+    Err(AppError::Operational {
+        command: command.to_owned(),
         message: format!(
-            "refusing to prune `{formula_name}`: `{}` exists on disk and `{}` could not be read ({err})",
-            opt_prefix.display(),
+            "refusing to prune `{formula_name}`: {reason} at `{}`",
             receipt_path.display()
         ),
         diagnostics: Vec::new(),
-    })?;
-    let receipt: serde_json::Value =
-        serde_json::from_str(&raw).map_err(|err| AppError::Operational {
-            command: "prune".to_owned(),
-            message: format!(
-                "refusing to prune `{formula_name}`: `{}` contains malformed JSON ({err})",
-                receipt_path.display()
-            ),
-            diagnostics: Vec::new(),
-        })?;
-    let receipt_tap = receipt
-        .get("source")
-        .and_then(|source| source.get("tap"))
-        .and_then(serde_json::Value::as_str)
-        .filter(|tap| !tap.is_empty());
-
-    match receipt_tap {
-        Some(tap) if !tap.eq_ignore_ascii_case(active_tap) => Ok(()),
-        Some(tap) => Err(AppError::Operational {
-            command: "prune".to_owned(),
-            message: format!(
-                "refusing to prune `{formula_name}`: `{}` is still installed from tap `{tap}`",
-                opt_prefix.display()
-            ),
-            diagnostics: Vec::new(),
-        }),
-        None => Err(AppError::Operational {
-            command: "prune".to_owned(),
-            message: format!(
-                "refusing to prune `{formula_name}`: `{}` is missing `source.tap`",
-                receipt_path.display()
-            ),
-            diagnostics: Vec::new(),
-        }),
-    }
+    })
 }
 
 fn compute_desired_apm_targets(
@@ -989,6 +1029,15 @@ fn build_next_sync_ledger(
         );
     }
 
+    if let Some(prev) = input.ledger {
+        entries.extend(
+            prev.entries
+                .iter()
+                .filter(|(name, _)| !formula_in_scope(input.config, name))
+                .map(|(name, entry)| (name.clone(), entry.clone())),
+        );
+    }
+
     Ledger {
         schema_version: LEDGER_SCHEMA_VERSION,
         scope: input.config.scope,
@@ -1051,21 +1100,33 @@ fn is_broken_symlink(path: &Path) -> bool {
 /// before scheduling `PruneSymlink`, failing closed on foreign symlinks or symlinked ancestors.
 fn verified_prune_symlink_identity(
     paths: &AppPaths,
-    dest_path: &Path,
+    deployment: &SkillDeployment,
     ledger: &Ledger,
     formula: &str,
     skill: &str,
-    target: HarnessId,
 ) -> Result<Option<FileIdentity>, AppError> {
+    let dest_path = &deployment.path;
+    let target = deployment.target;
     match classify_destination(paths, dest_path, Some(ledger))? {
         DestOrigin::Missing => Ok(None),
-        DestOrigin::HomebrewSymlink { identity, .. }
-        | DestOrigin::LedgerSymlink { identity, .. }
-        | DestOrigin::BrokenSymlink {
-            is_homebrew_owned: true,
+        DestOrigin::HomebrewSymlink {
+            link_target,
+            identity,
+        }
+        | DestOrigin::LedgerSymlink {
+            link_target,
             identity,
             ..
-        } => {
+        }
+        | DestOrigin::BrokenSymlink {
+            is_homebrew_owned: true,
+            link_target,
+            identity,
+        } if deployment.link_target.as_ref().map_or_else(
+            || legacy_link_matches_formula(paths, formula, dest_path, &link_target),
+            |recorded| *recorded == link_target,
+        ) =>
+        {
             let verified = identity.ok_or_else(|| {
                 AppError::Symlink(format!(
                     "missing verified file identity for existing symlink `{}`",
@@ -1075,15 +1136,14 @@ fn verified_prune_symlink_identity(
             Ok(Some(verified))
         }
         DestOrigin::ForeignSymlink { .. }
-        | DestOrigin::BrokenSymlink {
-            is_homebrew_owned: false,
-            ..
-        } => Err(AppError::PreflightBlocked {
+        | DestOrigin::HomebrewSymlink { .. }
+        | DestOrigin::LedgerSymlink { .. }
+        | DestOrigin::BrokenSymlink { .. } => Err(AppError::PreflightBlocked {
             count: 1,
             diagnostics: vec![
                 Diagnostic::error(
                     DiagnosticCode::ForeignSymlinkConflict,
-                    "refusing to prune foreign symlink that replaced a managed deployment",
+                    "refusing to prune symlink whose target does not match the managed deployment",
                 )
                 .with_formula(formula)
                 .with_skill(skill)
@@ -1120,6 +1180,28 @@ fn verified_prune_symlink_identity(
             ],
         }),
     }
+}
+
+fn legacy_link_matches_formula(
+    paths: &AppPaths,
+    formula: &str,
+    dest_path: &Path,
+    link_target: &Path,
+) -> bool {
+    let mut components = Path::new(formula).components();
+    if !matches!(components.next(), Some(Component::Normal(_))) || components.next().is_some() {
+        return false;
+    }
+    let opt_prefix = paths.brew_opt_dir().join(formula);
+    let resolved_target = std::path::absolute(dest_path.with_file_name(link_target))
+        .ok()
+        .and_then(|path| resolve_with_missing_suffix(&path));
+    let resolved_prefix = std::path::absolute(opt_prefix)
+        .ok()
+        .and_then(|path| resolve_with_missing_suffix(&path));
+    resolved_target
+        .zip(resolved_prefix)
+        .is_some_and(|(target, prefix)| target.starts_with(prefix))
 }
 
 fn sort_actions_deterministically(actions: &mut [SyncAction]) {
@@ -1193,7 +1275,7 @@ mod tests {
     use super::*;
     use crate::discovery::BundleKind;
     use crate::paths::BrewPrefixSource;
-    use crate::preflight::capture_file_identity;
+    use crate::preflight::{PreflightOptions, capture_file_identity, run_preflight};
     use crate::targets::BackendChoice;
     use crate::yaml_edit::TargetsStyle;
 
@@ -1575,6 +1657,138 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn sync_filters_preserve_out_of_scope_apm_and_symlink_deployments()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let paths = test_paths(tmp.path());
+        let skills = paths.home.join(".kimi/skills");
+        let dest = skills.join("beta-skill");
+        let source = paths
+            .brew_opt_dir()
+            .join("beta/share/beta/skills/beta-skill");
+        fs::create_dir_all(&source)?;
+        fs::create_dir_all(&skills)?;
+        symlink(&source, &dest)?;
+
+        let beta = apm_ledger_entry(
+            "beta",
+            LedgerSourceKind::Phase1Cache,
+            paths.phase1_packages_cache_dir().join("beta"),
+            "beta-skill",
+            vec![SkillDeployment {
+                target: HarnessId::Kimi,
+                backend: BackendKind::Symlink,
+                path: dest.clone(),
+                link_target: Some(source.clone()),
+            }],
+        );
+        let mut ledger = Ledger::new(Scope::User, None, paths.brew_prefix.clone());
+        ledger.entries.insert("beta".to_owned(), beta.clone());
+        let alpha = make_formula(
+            &paths,
+            "alpha",
+            PackageFormat::PkgshareSkills,
+            &["alpha-skill"],
+        );
+        let discovery = make_discovery(&paths, [alpha]);
+        let targets = make_targets(&[(HarnessId::Kimi, RoutingBackend::Symlink, skills)]);
+        let preflight = make_preflight(&[("alpha-skill", "alpha")]);
+
+        for (formulae, exclude) in [
+            (vec!["alpha".to_owned()], vec![]),
+            (vec![], vec!["beta".to_owned()]),
+            (
+                vec!["alpha".to_owned(), "beta".to_owned()],
+                vec!["beta".to_owned()],
+            ),
+        ] {
+            let config = EffectiveConfig {
+                formulae,
+                exclude,
+                ..EffectiveConfig::default()
+            };
+            let plan = HybridPlanner::plan_sync(&PlanInput {
+                paths: &paths,
+                config: &config,
+                discovery: &discovery,
+                targets: &targets,
+                preflight: &preflight,
+                ledger: Some(&ledger),
+                apm_manifest: None,
+                target_update_override: None,
+            })?;
+            assert!(
+                matches!(plan.actions.as_slice(), [SyncAction::CreateOrUpdateSymlink { formula, .. }] if formula == "alpha")
+            );
+            let next = plan.next_ledger.ok_or("expected next ledger")?;
+            assert_eq!(next.entries.get("beta"), Some(&beta));
+            assert!(next.entries.contains_key("alpha"));
+            assert_eq!(fs::read_link(&dest)?, source);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sync_requires_removal_evidence_for_tracked_formulae_missing_from_discovery()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let paths = test_paths(tmp.path());
+        let name = "old-tool";
+        let opt = paths.brew_opt_dir().join(name);
+        let receipt = opt.join("INSTALL_RECEIPT.json");
+        let mut ledger = Ledger::new(Scope::User, None, paths.brew_prefix.clone());
+        ledger.entries.insert(
+            name.to_owned(),
+            apm_ledger_entry(
+                name,
+                LedgerSourceKind::Phase1Cache,
+                paths.phase1_packages_cache_dir().join(name),
+                name,
+                Vec::new(),
+            ),
+        );
+        let discovery = make_discovery(&paths, []);
+        let input = PlanInput {
+            paths: &paths,
+            config: &EffectiveConfig::default(),
+            discovery: &discovery,
+            targets: &ResolvedTargets::default(),
+            preflight: &PreflightReport::default(),
+            ledger: Some(&ledger),
+            apm_manifest: None,
+            target_update_override: None,
+        };
+
+        fs::create_dir_all(&opt)?;
+        for contents in [
+            None,
+            Some("{}"),
+            Some(r#"{"source":{"tap":"ARTAGON/AITOOLS"}}"#),
+        ] {
+            if let Some(contents) = contents {
+                fs::write(&receipt, contents)?;
+            }
+            assert!(
+                matches!(HybridPlanner::plan_sync(&input), Err(AppError::Operational { command, .. }) if command == "sync")
+            );
+        }
+
+        fs::write(&receipt, r#"{"source":{"tap":"homebrew/core"}}"#)?;
+        let plan = HybridPlanner::plan_sync(&input)?;
+        assert!(
+            matches!(plan.actions.as_slice(), [SyncAction::PruneApmPackage { formula, .. }] if formula == name)
+        );
+        assert!(
+            plan.next_ledger
+                .ok_or("expected next ledger")?
+                .entries
+                .is_empty()
+        );
+        Ok(())
+    }
+
     #[test]
     fn phase1_to_phase2_migration_prunes_old_cache_path_before_native_install()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -1911,6 +2125,94 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn offline_sync_blocks_install_and_reconciliation_before_cleanup()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let paths = test_paths(tmp.path());
+        let formula = make_formula(&paths, "alpha", PackageFormat::NativeApm, &["alpha-skill"]);
+        let source = formula.skills[0].source_dir.clone();
+        let discovery = make_discovery(&paths, [formula]);
+        let skills = paths.home.join(".claude/skills");
+        let dest = skills.join("alpha-skill");
+        fs::create_dir_all(&skills)?;
+        fs::create_dir_all(&source)?;
+        symlink(&source, &dest)?;
+        let targets = make_targets(&[(HarnessId::Claude, RoutingBackend::Apm, skills.clone())]);
+        let preflight = run_preflight(
+            &paths,
+            &discovery,
+            &targets,
+            None,
+            &PreflightOptions::default(),
+        )?;
+        assert_eq!(preflight.homebrew_symlinks_to_remove.len(), 1);
+
+        let manifest = ApmManifestState {
+            path: paths.home.join(".apm/apm.yml"),
+            exists: true,
+            targets: vec!["claude".to_owned()],
+            remote_apm_deps: vec!["devDependencies.apm[0] (inert-marker)".to_owned()],
+            ..ApmManifestState::default()
+        };
+        let offline = EffectiveConfig {
+            offline: true,
+            ..EffectiveConfig::default()
+        };
+        let install = PlanInput {
+            paths: &paths,
+            config: &offline,
+            discovery: &discovery,
+            targets: &targets,
+            preflight: &preflight,
+            ledger: None,
+            apm_manifest: Some(&manifest),
+            target_update_override: None,
+        };
+        let native_targets = make_targets(&[(HarnessId::Claude, RoutingBackend::Symlink, skills)]);
+        let empty_discovery = make_discovery(&paths, []);
+        let empty_preflight = PreflightReport::default();
+        let reconcile = PlanInput {
+            discovery: &empty_discovery,
+            preflight: &empty_preflight,
+            targets: &native_targets,
+            target_update_override: Some(TargetUpdateMode::Replace(Vec::new())),
+            ..install
+        };
+
+        for input in [&install, &reconcile] {
+            let Err(AppError::Operational {
+                command,
+                message,
+                diagnostics,
+            }) = HybridPlanner::plan_sync(input)
+            else {
+                return Err("expected offline planning rejection".into());
+            };
+            assert_eq!(command, "sync");
+            assert!(!message.contains("inert-marker"));
+            assert_eq!(diagnostics.len(), 1);
+            assert_eq!(diagnostics[0].code, DiagnosticCode::OfflineRemoteDeps);
+            assert_eq!(diagnostics[0].severity, Severity::Error);
+            assert!(diagnostics[0].message.contains("devDependencies.apm"));
+            assert!(!diagnostics[0].message.contains("inert-marker"));
+        }
+        let no_apm_actions = PlanInput {
+            targets: &ResolvedTargets::default(),
+            target_update_override: None,
+            ..reconcile
+        };
+        assert!(
+            HybridPlanner::plan_sync(&no_apm_actions)?
+                .actions
+                .is_empty()
+        );
+        assert_eq!(fs::read_link(&dest)?, source);
+        assert!(!paths.xdg_state_home.exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn symlink_to_apm_transition_does_not_double_prune_cleaned_symlink()
     -> Result<(), Box<dyn std::error::Error>> {
         let tmp = TempDir::new()?;
@@ -2056,17 +2358,22 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn plan_prune_and_uninstall_fail_closed_if_managed_symlink_replaced_by_foreign_symlink()
+    fn teardown_rejects_replacement_links_even_when_homebrew_owned()
     -> Result<(), Box<dyn std::error::Error>> {
         let tmp = TempDir::new()?;
         let paths = test_paths(tmp.path());
         let skills_dir = paths.home.join(".claude/skills");
         let foreign_target = tmp.path().join("outside-user-skill");
+        let other_formula = paths.brew_opt_dir().join("other/skills");
+        let other_target = other_formula.join("other-skill");
         fs::create_dir_all(&skills_dir)?;
         fs::create_dir_all(&foreign_target)?;
+        fs::create_dir_all(&other_target)?;
 
         let dest = skills_dir.join("gone-skill");
-        symlink(&foreign_target, &dest)?;
+        let recorded = paths
+            .brew_opt_dir()
+            .join("gone/share/gone/skills/gone-skill");
 
         let mut ledger = Ledger::new(Scope::User, None, paths.brew_prefix.clone());
         ledger.entries.insert(
@@ -2086,11 +2393,7 @@ mod tests {
                             target: HarnessId::Claude,
                             backend: BackendKind::Symlink,
                             path: dest.clone(),
-                            link_target: Some(
-                                paths
-                                    .brew_opt_dir()
-                                    .join("gone/share/gone/skills/gone-skill"),
-                            ),
+                            link_target: Some(recorded.clone()),
                         }],
                     },
                 )]),
@@ -2100,14 +2403,55 @@ mod tests {
         let empty_discovery = make_discovery(&paths, []);
         let config = EffectiveConfig::default();
 
-        assert!(matches!(
-            HybridPlanner::plan_prune(&paths, &config, &empty_discovery, Some(&ledger)),
-            Err(AppError::PreflightBlocked { .. })
-        ));
-        assert!(matches!(
-            HybridPlanner::plan_uninstall(&paths, &config, Some(&ledger), &[], true),
-            Err(AppError::PreflightBlocked { .. })
-        ));
+        for link_target in [Some(recorded.clone()), None] {
+            ledger
+                .entries
+                .get_mut("gone")
+                .ok_or("entry missing")?
+                .skills
+                .get_mut("gone-skill")
+                .ok_or("skill missing")?
+                .deployments[0]
+                .link_target = link_target;
+            for replacement in [
+                &foreign_target,
+                &other_target,
+                &other_formula.join("missing-skill"),
+            ] {
+                symlink(replacement, &dest)?;
+                for plan in [
+                    HybridPlanner::plan_sync(&PlanInput {
+                        paths: &paths,
+                        config: &config,
+                        discovery: &empty_discovery,
+                        targets: &ResolvedTargets::default(),
+                        preflight: &PreflightReport::default(),
+                        ledger: Some(&ledger),
+                        apm_manifest: None,
+                        target_update_override: None,
+                    }),
+                    HybridPlanner::plan_prune(&paths, &config, &empty_discovery, Some(&ledger)),
+                    HybridPlanner::plan_uninstall(&paths, &config, Some(&ledger), &[], true),
+                ] {
+                    let Err(AppError::PreflightBlocked {
+                        count: 1,
+                        diagnostics,
+                    }) = plan
+                    else {
+                        return Err("expected a blocking ownership conflict".into());
+                    };
+                    assert_eq!(diagnostics[0].code, DiagnosticCode::ForeignSymlinkConflict);
+                    assert_eq!(diagnostics[0].path.as_deref(), Some(dest.as_path()));
+                    assert_eq!(fs::read_link(&dest)?, *replacement);
+                }
+                fs::remove_file(&dest)?;
+            }
+
+            symlink(&recorded, &dest)?;
+            let plan = HybridPlanner::plan_uninstall(&paths, &config, Some(&ledger), &[], true)?;
+            assert_eq!(plan.summary.planned_symlink_prunes, 1);
+            fs::remove_file(&dest)?;
+        }
         Ok(())
     }
 

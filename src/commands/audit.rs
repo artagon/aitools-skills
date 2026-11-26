@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use serde_json::{json, to_value};
 
+use crate::backend::apm::redact_sensitive_text;
 use crate::backend::{ApmBackend, SymlinkBackend};
 use crate::cli::AuditArgs;
 use crate::commands::AppContext;
@@ -13,37 +14,14 @@ use crate::preflight::{DestOrigin, classify_destination};
 use crate::targets::{BackendChoice, Scope};
 
 const SNIPPET_CHARS: usize = 600;
-const REDACTED: &str = "<redacted>";
-const SENSITIVE_KEY_FRAGMENTS: &[&str] = &[
-    "token",
-    "password",
-    "passwd",
-    "secret",
-    "apikey",
-    "api_key",
-    "api-key",
-    "auth",
-    "credential",
-    "private-key",
-    "private_key",
-];
-const SENSITIVE_SCHEME_WORDS: &[&str] = &["bearer", "basic", "token"];
-const SECRET_PREFIXES: &[&str] = &[
-    "ghp_",
-    "gho_",
-    "ghu_",
-    "ghs_",
-    "ghr_",
-    "github_pat_",
-    "glpat-",
-    "xoxb-",
-    "xoxp-",
-];
 
 /// Execute `aitools-skills audit` (`apm audit --ci` in `~/.apm` for user scope or `<project_dir>`
 /// for project scope, plus native symlink and SHA-256 ledger integrity verification).
+///
+/// `--dry-run` never spawns `apm` (neither `--version` nor `audit --ci`); it only scans `PATH`.
 pub fn run(ctx: &AppContext, _args: &AuditArgs) -> Result<CommandReport, AppError> {
     let config = &ctx.config;
+    let dry_run = config.dry_run;
     let mut diagnostics = Vec::new();
     let mut exit_code_override: Option<ExitCode> = None;
     let mut human_lines = vec![format!(
@@ -73,7 +51,11 @@ pub fn run(ctx: &AppContext, _args: &AuditArgs) -> Result<CommandReport, AppErro
             )
         }
         BackendChoice::Auto | BackendChoice::Apm => {
-            let probe = ApmBackend::probe(&ctx.env)?;
+            let probe = if dry_run {
+                ApmBackend::probe_path_only(&ctx.env)
+            } else {
+                ApmBackend::probe(&ctx.env)?
+            };
             if !probe.available {
                 if config.backend == BackendChoice::Apm {
                     diagnostics.push(
@@ -120,18 +102,37 @@ pub fn run(ctx: &AppContext, _args: &AuditArgs) -> Result<CommandReport, AppErro
                         "apm_version": probe.version,
                     }),
                 )
+            } else if dry_run {
+                human_lines.push(format!(
+                    "  OpenAPM audit: skipped (dry-run; would run `apm audit --ci` in `{}`)",
+                    audit_dir.display()
+                ));
+                (
+                    "skipped",
+                    json!({
+                        "status": "skipped",
+                        "reason": "dry-run never spawns `apm audit --ci`",
+                        "working_dir": to_value(&audit_dir)?,
+                        "manifest_exists": true,
+                        "apm_path": to_value(&probe.path)?,
+                        "apm_version": probe.version,
+                    }),
+                )
             } else {
                 let backend = ApmBackend {
                     binary_path: probe.path.clone(),
                     offline: config.offline,
                 };
                 let result = backend.run_audit_ci(&audit_dir)?;
-                let redacted_stdout = redact_sensitive_text(&result.stdout);
-                let redacted_stderr = redact_sensitive_text(&result.stderr);
 
                 if result.exit_code != 0 {
                     exit_code_override = Some(ExitCode::OperationalError);
-                    let snippet = audit_failure_snippet(&redacted_stderr, &redacted_stdout);
+                    // R8-04: only a redacted, bounded snippet reaches the diagnostic; raw child
+                    // text never reaches `data`.
+                    let snippet = audit_failure_snippet(
+                        &redact_sensitive_text(&result.stderr),
+                        &redact_sensitive_text(&result.stdout),
+                    );
                     diagnostics.push(
                         Diagnostic::error(
                             DiagnosticCode::InvalidPackageManifest,
@@ -160,8 +161,7 @@ pub fn run(ctx: &AppContext, _args: &AuditArgs) -> Result<CommandReport, AppErro
                             "manifest_exists": true,
                             "apm_path": to_value(&probe.path)?,
                             "apm_version": probe.version,
-                            "stdout": truncate_chars(&redacted_stdout, SNIPPET_CHARS),
-                            "stderr": truncate_chars(&redacted_stderr, SNIPPET_CHARS),
+                            "output": child_output_summary(&result.stdout, &result.stderr),
                         }),
                     )
                 } else {
@@ -178,8 +178,7 @@ pub fn run(ctx: &AppContext, _args: &AuditArgs) -> Result<CommandReport, AppErro
                             "manifest_exists": true,
                             "apm_path": to_value(&probe.path)?,
                             "apm_version": probe.version,
-                            "stdout": truncate_chars(&redacted_stdout, SNIPPET_CHARS),
-                            "stderr": truncate_chars(&redacted_stderr, SNIPPET_CHARS),
+                            "output": child_output_summary(&result.stdout, &result.stderr),
                         }),
                     )
                 }
@@ -593,7 +592,7 @@ pub fn run(ctx: &AppContext, _args: &AuditArgs) -> Result<CommandReport, AppErro
         },
     });
 
-    let mut report = CommandReport::new("audit", false, data);
+    let mut report = CommandReport::new("audit", dry_run, data);
     report.human_lines = human_lines;
     report.diagnostics = diagnostics;
     report.exit_code_override = exit_code_override;
@@ -621,118 +620,19 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     }
 }
 
-/// Scrub URL credentials, query strings, bearer/basic tokens, and sensitive key=value pairs
-/// before surfacing `apm audit --ci` output in diagnostics or JSON.
-fn redact_sensitive_text(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut redact_next = false;
-    let mut rest = input;
-    while !rest.is_empty() {
-        let ws_len = rest.len() - rest.trim_start().len();
-        out.push_str(&rest[..ws_len]);
-        rest = &rest[ws_len..];
-        let token_len = rest.find(char::is_whitespace).unwrap_or(rest.len());
-        let token = &rest[..token_len];
-        rest = &rest[token_len..];
-        if token.is_empty() {
-            continue;
-        }
-        if redact_next {
-            let lower = bare_lower(token);
-            if SENSITIVE_SCHEME_WORDS.contains(&lower.as_str()) {
-                out.push_str(token);
-            } else {
-                out.push_str(REDACTED);
-                redact_next = false;
-            }
-            continue;
-        }
-        let (redacted, wants_next) = redact_token(token);
-        out.push_str(&redacted);
-        redact_next = wants_next;
-    }
-    out
-}
-
-fn bare_lower(token: &str) -> String {
-    token
-        .trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | '<' | '>' | ','))
-        .to_ascii_lowercase()
-}
-
-fn redact_token(token: &str) -> (String, bool) {
-    let lower = bare_lower(token);
-    if lower == "bearer" {
-        return (token.to_owned(), true);
-    }
-    if SECRET_PREFIXES
-        .iter()
-        .any(|prefix| lower.starts_with(prefix))
-    {
-        return (REDACTED.to_owned(), false);
-    }
-    let token = redact_url_parts(token);
-    if let Some(sep) = token.find(['=', ':'])
-        && !token[sep..].starts_with("://")
-    {
-        let key = token[..sep]
-            .trim_start_matches(['-', '"', '\''])
-            .trim_end_matches(['"', '\''])
-            .to_ascii_lowercase();
-        let identifier = !key.is_empty()
-            && key
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
-        if identifier
-            && SENSITIVE_KEY_FRAGMENTS
-                .iter()
-                .any(|fragment| key.contains(fragment))
-        {
-            let value = &token[sep + 1..];
-            return if value.is_empty() {
-                (token, true)
-            } else {
-                (format!("{}{REDACTED}", &token[..=sep]), false)
-            };
-        }
-    }
-    (token, false)
-}
-
-fn redact_url_parts(token: &str) -> String {
-    let mut out = String::with_capacity(token.len());
-    let mut rest = token;
-    while let Some(idx) = rest.find("://") {
-        let authority_start = idx + 3;
-        out.push_str(&rest[..authority_start]);
-        let after = &rest[authority_start..];
-        let authority_len = after
-            .find(['/', '?', '#', '"', '\'', '<', '>'])
-            .unwrap_or(after.len());
-        let authority = &after[..authority_len];
-        if let Some(at) = authority.rfind('@') {
-            out.push_str(REDACTED);
-            out.push_str(&authority[at..]);
-        } else {
-            out.push_str(authority);
-        }
-        rest = &after[authority_len..];
-    }
-    out.push_str(rest);
-
-    let mut redacted = String::with_capacity(out.len());
-    let mut rest = out.as_str();
-    while let Some(idx) = rest.find('?') {
-        redacted.push_str(&rest[..=idx]);
-        let after = &rest[idx + 1..];
-        let query_len = after.find(['"', '\'']).unwrap_or(after.len());
-        if query_len > 0 {
-            redacted.push_str(REDACTED);
-        }
-        rest = &after[query_len..];
-    }
-    redacted.push_str(rest);
-    redacted
+/// Allowlisted metadata about `apm audit --ci` output.
+///
+/// Arbitrary child text never enters structured `data` (R8-04): a credential that slips past
+/// redaction must not reach machine-parsed `--json` payloads. Failures carry a redacted,
+/// bounded snippet in their diagnostic instead.
+fn child_output_summary(stdout: &str, stderr: &str) -> serde_json::Value {
+    json!({
+        "omitted": true,
+        "stdout_bytes": stdout.len(),
+        "stderr_bytes": stderr.len(),
+        "stdout_lines": stdout.lines().count(),
+        "stderr_lines": stderr.lines().count(),
+    })
 }
 
 #[cfg(test)]
@@ -871,6 +771,87 @@ mod tests {
         assert!(!serialized.contains("ghp_1234567890"));
         assert!(!serialized.contains("token=abc"));
         assert!(serialized.contains("<redacted>"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compact_json_and_multiline_child_output_never_leaks_values() -> TestResult {
+        // R8-04: inert markers only; the child prints compact JSON and multiline key/values.
+        let tmp = TempDir::new()?;
+        let root = fs::canonicalize(tmp.path())?;
+        let ctx = context(&root)?;
+        fs::create_dir_all(ctx.paths.user_apm_dir())?;
+        fs::write(ctx.paths.user_apm_manifest(), "name: user\n")?;
+
+        for exit_code in [0, 1] {
+            write_executable(
+                &root.join("bin/apm"),
+                &format!(
+                    "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'apm 0.35.0'; exit 0; fi\n\
+                     printf '%s\\n' '{{\"token\":\"inert-marker-a\"}}' '{{\"api_key\": \"inert-marker-b\"}}'\n\
+                     printf '%s\\n' 'password:' '  inert-marker-c' '{{\"token\":\"inert-marker-d\"}}' >&2\n\
+                     exit {exit_code}\n"
+                ),
+            )?;
+            let report = run(&ctx, &AuditArgs::default())?;
+            let serialized = serde_json::to_string(&report)?;
+            assert!(
+                !serialized.contains("inert-marker"),
+                "exit {exit_code} leaked: {serialized}"
+            );
+            let apm = &report.data["apm_audit"];
+            assert!(apm.get("stdout").is_none() && apm.get("stderr").is_none());
+            assert_eq!(apm["output"]["omitted"], true);
+            assert_eq!(apm["output"]["stdout_lines"], 2);
+            assert_eq!(apm["output"]["stderr_lines"], 3);
+            if exit_code == 0 {
+                assert_eq!(apm["status"], "passed");
+            } else {
+                assert_eq!(apm["status"], "failed");
+                assert!(serialized.contains("<redacted>"));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dry_run_never_spawns_apm_and_reports_dry_run() -> TestResult {
+        // R8-01: neither `apm --version` nor `apm audit --ci` may run during `--dry-run`.
+        let tmp = TempDir::new()?;
+        let root = fs::canonicalize(tmp.path())?;
+        let mut ctx = context(&root)?;
+        let spawned = root.join("apm-spawned.log");
+        write_executable(
+            &root.join("bin/apm"),
+            &format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\nexit 0\n",
+                spawned.display()
+            ),
+        )?;
+        fs::create_dir_all(ctx.paths.user_apm_dir())?;
+        fs::write(ctx.paths.user_apm_manifest(), "name: user\n")?;
+        ctx.config.dry_run = true;
+
+        for backend in [BackendChoice::Auto, BackendChoice::Apm] {
+            ctx.config.backend = backend;
+            let report = run(&ctx, &AuditArgs::default())?;
+            assert!(report.dry_run, "{backend:?}");
+            assert_eq!(report.data["apm_audit"]["status"], "skipped");
+            assert_eq!(
+                report.data["apm_audit"]["apm_path"],
+                to_value(root.join("bin/apm"))?
+            );
+            assert!(report.data["apm_audit"]["apm_version"].is_null());
+        }
+        assert!(!spawned.exists(), "dry-run must never spawn `apm`");
+
+        ctx.config.dry_run = false;
+        ctx.config.backend = BackendChoice::Auto;
+        let live = run(&ctx, &AuditArgs::default())?;
+        assert!(!live.dry_run);
+        assert_eq!(fs::read_to_string(&spawned)?, "--version\naudit --ci\n");
         Ok(())
     }
 
