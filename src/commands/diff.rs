@@ -5,9 +5,10 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, to_value};
 use similar::TextDiff;
 
-use crate::backend::{ApmBackend, HybridPlanner, PlanInput, SyncAction};
+use crate::backend::{HybridPlanner, PlanInput, SyncAction};
 use crate::cli::DiffArgs;
 use crate::commands::AppContext;
+use crate::commands::sync::find_apm_on_path;
 use crate::discovery::{DiscoveryOptions, DiscoveryResult, discover_tap_formulae};
 use crate::error::{AppError, Diagnostic, DiagnosticCode};
 use crate::ledger::{BackendKind, Ledger, read_ledger_for_scope};
@@ -42,11 +43,12 @@ pub fn run(ctx: &AppContext, args: &DiffArgs) -> Result<CommandReport, AppError>
     };
     let discovery = discover_tap_formulae(&ctx.paths, &discovery_opts)?;
 
-    // For `--backend symlink`, skip `ApmBackend::probe` entirely.
-    // For `auto`/`apm`, only probe `$PATH` availability; NEVER run `apm install/uninstall/audit/--dry-run`.
+    // For `--backend symlink`, skip APM detection entirely.
+    // For `auto`/`apm`, use the subprocess-free `PATH` scan shared with `sync --dry-run`;
+    // `diff` NEVER spawns `apm` (not even `apm --version`).
     let apm_available = match config.backend {
         BackendChoice::Symlink => false,
-        BackendChoice::Auto | BackendChoice::Apm => ApmBackend::probe(&ctx.env)?.available,
+        BackendChoice::Auto | BackendChoice::Apm => find_apm_on_path(&ctx.env).is_some(),
     };
 
     let targets = ctx.registry.resolve_targets(
@@ -466,6 +468,36 @@ mod tests {
         assert!(!ctx.paths.xdg_state_home.exists());
         assert!(!ctx.paths.xdg_cache_home.exists());
         assert!(!ctx.paths.home.exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn auto_and_apm_backends_detect_apm_on_path_without_spawning_it() -> TestResult {
+        for backend in [BackendChoice::Auto, BackendChoice::Apm] {
+            let tmp = TempDir::new()?;
+            let mut ctx = context(tmp.path())?;
+            ctx.config.backend = backend;
+            ctx.config.targets = vec!["claude".to_owned()];
+            create_formula_skill(tmp.path(), "demo", "demo-skill", "# Demo skill\n")?;
+
+            // Any invocation, including `apm --version`, leaves a marker.
+            let apm_log = tmp.path().join("apm-called.log");
+            write_executable(
+                &tmp.path().join("bin/apm"),
+                &format!(
+                    "#!/bin/sh\necho \"$*\" >> '{}'\nexit 99\n",
+                    apm_log.display()
+                ),
+            )?;
+
+            let report = run(&ctx, &DiffArgs::default())?;
+            assert!(report.dry_run);
+            assert_eq!(report.data["apm_available"], true, "{backend:?}");
+            assert!(!apm_log.exists(), "{backend:?}: diff spawned `apm`");
+            assert!(!ctx.paths.xdg_state_home.exists());
+            assert!(!ctx.paths.xdg_cache_home.exists());
+        }
         Ok(())
     }
 

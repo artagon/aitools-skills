@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::backend::{
-    ActionPhase, ActionResult, ActionStatus, ApmBackend, ApmProbeInfo, ApplyReport, HybridPlanner,
-    PlanInput, PlanSummary, SkillBackend, SymlinkBackend, SyncAction,
+    ActionPhase, ActionResult, ActionStatus, ApmBackend, ApmProbeInfo, ApplyReport, ExecutionPlan,
+    HybridPlanner, PlanInput, PlanSummary, SkillBackend, SymlinkBackend, SyncAction,
 };
 use crate::cli::SyncArgs;
 use crate::commands::AppContext;
@@ -19,8 +19,8 @@ use crate::output::CommandReport;
 use crate::paths::{AppPaths, EnvLookup};
 use crate::preflight::{CollisionRecord, PreflightOptions, PreflightReport, run_preflight};
 use crate::targets::{
-    BackendChoice, HarnessId, HarnessRegistry, RoutingBackend, RoutingDecision, Scope,
-    TargetResolveRequest,
+    BackendChoice, HarnessId, HarnessRegistry, ResolvedTargets, RoutingBackend, RoutingDecision,
+    Scope, TargetResolveRequest,
 };
 use crate::yaml_edit::{ApmManifestState, TargetUpdateMode, inspect_apm_manifest};
 
@@ -95,49 +95,35 @@ pub fn run(ctx: &AppContext, args: &SyncArgs) -> Result<CommandReport, AppError>
     };
     let discovery = discover_tap_formulae(&ctx.paths, &discovery_opts)?;
 
-    // Live runs hold the ledger lock from the ledger read until after the ledger write.
-    let mut access = LedgerAccess::open(ctx)?;
-    let ledger = access.ledger.clone();
-
-    let manifest_path = match config.scope {
-        Scope::User => ctx.paths.user_apm_manifest(),
-        Scope::Project => ctx.paths.project_apm_manifest(),
-    };
-    let apm_manifest = inspect_apm_manifest(&manifest_path)?;
-    let target_update_override = target_update_override(
-        &set_targets,
-        &remove_targets,
-        &apm_manifest,
-        &resolved.apm_targets,
-    );
-
-    let transitioning = transitioning_apm_targets(ledger.as_ref(), &resolved.decisions);
-    let preflight_opts = PreflightOptions {
-        force: config.force,
-        include_generic: config.include_generic,
-        dedupe_identical: config.dedupe_identical,
-        prefer_formulae: config.prefer.clone(),
-        transitioning_apm_targets: transitioning.clone(),
-    };
-    let preflight = run_preflight(
-        &ctx.paths,
-        &discovery,
-        &resolved,
-        ledger.as_ref(),
-        &preflight_opts,
-    )?;
-
-    // Fails closed with `PreflightBlocked` before any mutation or cache synthesis.
-    let plan = HybridPlanner::plan_sync(&PlanInput {
-        paths: &ctx.paths,
+    let planning_input = PlanningInput {
+        ctx,
         config: &config,
+        resolved: &resolved,
         discovery: &discovery,
-        targets: &resolved,
-        preflight: &preflight,
-        ledger: ledger.as_ref(),
-        apm_manifest: Some(&apm_manifest),
-        target_update_override: target_update_override.clone(),
-    })?;
+        set_targets: &set_targets,
+        remove_targets: &remove_targets,
+    };
+
+    // Live runs first plan against an unlocked, read-only ledger snapshot, so a fail-closed
+    // preflight or planning error never creates the state directory or the `.lock` file.
+    if !dry_run {
+        let scope = config.scope;
+        let snapshot_path = Ledger::ledger_path(&ctx.paths, scope);
+        let project_root = (scope == Scope::Project).then_some(ctx.paths.project_dir.as_path());
+        let snapshot = read_ledger_for_scope(&snapshot_path, scope, project_root)?;
+        plan_against_ledger(&planning_input, snapshot.as_ref())?;
+    }
+
+    // Live runs hold the ledger lock from the authoritative ledger re-read until after the
+    // ledger write, and re-plan under the lock so a concurrent writer cannot cause TOCTOU drift.
+    let mut access = LedgerAccess::open(ctx)?;
+    // Fails closed with `PreflightBlocked` before any mutation or cache synthesis.
+    let SyncPlanning {
+        target_update_override,
+        transitioning,
+        preflight,
+        plan,
+    } = plan_against_ledger(&planning_input, access.ledger.as_ref())?;
 
     let apm = apm_backend_for(ctx, &plan.actions, apm_status.path.clone())?;
     let mut results = Vec::new();
@@ -216,6 +202,80 @@ pub fn run(ctx: &AppContext, args: &SyncArgs) -> Result<CommandReport, AppError>
     report.human_lines = human_lines;
     report.diagnostics = plan.diagnostics;
     Ok(report)
+}
+
+/// Ledger-independent inputs shared by the unlocked pre-check and the locked re-plan.
+#[derive(Clone, Copy)]
+struct PlanningInput<'a> {
+    ctx: &'a AppContext,
+    config: &'a EffectiveConfig,
+    resolved: &'a ResolvedTargets,
+    discovery: &'a DiscoveryResult,
+    set_targets: &'a [String],
+    remove_targets: &'a [String],
+}
+
+/// Preflight and plan computed against one ledger snapshot.
+struct SyncPlanning {
+    target_update_override: Option<TargetUpdateMode>,
+    transitioning: BTreeSet<HarnessId>,
+    preflight: PreflightReport,
+    plan: ExecutionPlan,
+}
+
+/// Run preflight and hybrid planning against `ledger` (read-only; never writes or spawns `apm`).
+fn plan_against_ledger(
+    input: &PlanningInput<'_>,
+    ledger: Option<&Ledger>,
+) -> Result<SyncPlanning, AppError> {
+    let PlanningInput {
+        ctx,
+        config,
+        resolved,
+        discovery,
+        set_targets,
+        remove_targets,
+    } = *input;
+
+    let manifest_path = match config.scope {
+        Scope::User => ctx.paths.user_apm_manifest(),
+        Scope::Project => ctx.paths.project_apm_manifest(),
+    };
+    let apm_manifest = inspect_apm_manifest(&manifest_path)?;
+    let target_update_override = target_update_override(
+        set_targets,
+        remove_targets,
+        &apm_manifest,
+        &resolved.apm_targets,
+    );
+
+    let transitioning = transitioning_apm_targets(ledger, &resolved.decisions);
+    let preflight_opts = PreflightOptions {
+        force: config.force,
+        include_generic: config.include_generic,
+        dedupe_identical: config.dedupe_identical,
+        prefer_formulae: config.prefer.clone(),
+        transitioning_apm_targets: transitioning.clone(),
+    };
+    let preflight = run_preflight(&ctx.paths, discovery, resolved, ledger, &preflight_opts)?;
+
+    let plan = HybridPlanner::plan_sync(&PlanInput {
+        paths: &ctx.paths,
+        config,
+        discovery,
+        targets: resolved,
+        preflight: &preflight,
+        ledger,
+        apm_manifest: Some(&apm_manifest),
+        target_update_override: target_update_override.clone(),
+    })?;
+
+    Ok(SyncPlanning {
+        target_update_override,
+        transitioning,
+        preflight,
+        plan,
+    })
 }
 
 /// Overlay `sync`-only flags onto the effective configuration.
@@ -333,7 +393,10 @@ fn detect_apm(
 }
 
 /// Write-free, subprocess-free lookup of the first absolute `PATH` entry holding an executable `apm`.
-fn find_apm_on_path(env: &dyn EnvLookup) -> Option<PathBuf> {
+///
+/// Read-only commands (`sync --dry-run`, `diff`) use this instead of `ApmBackend::probe`, which
+/// spawns `apm --version`.
+pub(crate) fn find_apm_on_path(env: &dyn EnvLookup) -> Option<PathBuf> {
     let raw = env.get_os("PATH")?;
     std::env::split_paths(&raw)
         .filter(|dir| dir.is_absolute())
@@ -960,6 +1023,42 @@ mod tests {
         run(&ctx, &args)?;
         let link = fs::read_link(root.join("home/.claude/skills/shared"))?;
         assert_eq!(link, root.join("brew/opt/alpha/share/alpha/skills/shared"));
+        Ok(())
+    }
+
+    #[test]
+    fn live_blocked_preflight_creates_no_state_dir_or_lock() -> TestResult {
+        let tmp = TempDir::new()?;
+        let root = fs::canonicalize(tmp.path())?;
+        let mut ctx = context(&root)?;
+        ctx.config.backend = BackendChoice::Symlink;
+        ctx.config.targets = vec!["claude".to_owned()];
+        skill(&formula_dir(&root, "alpha")?.join("skills/shared"), "# a")?;
+        skill(&formula_dir(&root, "beta")?.join("skills/shared"), "# b")?;
+        executable(&root.join("bin/claude"), "#!/bin/sh\nexit 0\n")?;
+        fs::create_dir_all(root.join("home"))?;
+
+        let before = tree(&root);
+        let blocked = run(&ctx, &SyncArgs::default());
+        assert!(matches!(
+            blocked,
+            Err(AppError::PreflightBlocked { ref diagnostics, .. })
+                if diagnostics.iter().any(|d| d.code == DiagnosticCode::SkillCollision)
+        ));
+        assert_eq!(tree(&root), before, "blocked live sync must not write");
+        assert!(!ctx.paths.xdg_state_home.exists());
+        assert!(!ctx.paths.ledger_lock_file().exists());
+
+        // Once unblocked, the live run takes the lock, re-plans, and persists the ledger.
+        ctx.config.prefer = vec!["beta".to_owned()];
+        let report = run(&ctx, &SyncArgs::default())?;
+        assert_eq!(report.effective_exit_code(false), ExitCode::Ok);
+        assert_eq!(report.data["apply"]["ledger_updated"], true);
+        assert!(ctx.paths.ledger_lock_file().is_file());
+        assert_eq!(
+            fs::read_link(root.join("home/.claude/skills/shared"))?,
+            root.join("brew/opt/beta/share/beta/skills/shared")
+        );
         Ok(())
     }
 
