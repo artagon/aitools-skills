@@ -182,8 +182,18 @@ pub fn discover_tap_formulae(
         }
 
         let opt_prefix = opt_dir.join(&name);
-        let Some(receipt) = read_install_receipt(&opt_prefix) else {
-            continue;
+        let receipt_path = opt_prefix.join("INSTALL_RECEIPT.json");
+        let receipt = match read_install_receipt(&receipt_path) {
+            Ok(Some(receipt)) => receipt,
+            Ok(None) => continue,
+            Err(message) => {
+                result.diagnostics.push(
+                    Diagnostic::error(DiagnosticCode::InvalidPackageManifest, message)
+                        .with_formula(&name)
+                        .with_path(&receipt_path),
+                );
+                continue;
+            }
         };
         let Some(tap) = receipt_tap(&receipt) else {
             continue;
@@ -650,9 +660,29 @@ fn sorted_child_names(dir: &Path) -> Result<Vec<String>, AppError> {
     Ok(names)
 }
 
-fn read_install_receipt(opt_prefix: &Path) -> Option<serde_json::Value> {
-    let raw = fs::read_to_string(opt_prefix.join("INSTALL_RECEIPT.json")).ok()?;
-    serde_json::from_str(&raw).ok()
+fn read_install_receipt(path: &Path) -> Result<Option<serde_json::Value>, &'static str> {
+    use std::io::ErrorKind;
+
+    let unreadable = "Cannot read Homebrew installation receipt";
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return Ok(None);
+        }
+        Err(_) => return Err("Cannot inspect Homebrew installation receipt"),
+    };
+    let metadata = if metadata.is_symlink() {
+        fs::metadata(path).map_err(|_| unreadable)?
+    } else {
+        metadata
+    };
+    if !metadata.is_file() {
+        return Err("Homebrew installation receipt is not a regular file");
+    }
+    let raw = fs::read_to_string(path).map_err(|_| unreadable)?;
+    serde_json::from_str(&raw)
+        .map(Some)
+        .map_err(|_| "Malformed JSON in Homebrew installation receipt")
 }
 
 fn receipt_tap(receipt: &serde_json::Value) -> Option<String> {
@@ -1158,6 +1188,54 @@ mod tests {
         let result = discover_tap_formulae(&paths, &DiscoveryOptions::default())?;
         assert!(result.formulae.is_empty());
         assert_eq!(result.tap, TAP);
+        Ok(())
+    }
+
+    #[test]
+    fn diagnoses_malformed_and_unreadable_receipts_and_skips_missing_receipts() -> TestResult {
+        let tmp = TempDir::new()?;
+        let paths = paths_for(&tmp, &tmp.path().join("brew"))?;
+        let opt = paths.brew_opt_dir();
+        let malformed = opt.join("malformed/INSTALL_RECEIPT.json");
+        write(&malformed, "{")?;
+        let unreadable = opt.join("unreadable/INSTALL_RECEIPT.json");
+        fs::create_dir_all(opt.join("unreadable"))?;
+        fs::write(&unreadable, [0xff])?;
+        fs::create_dir(opt.join("missing"))?;
+        fs::write(opt.join("not-a-directory"), b"non-Homebrew entry")?;
+
+        let result = discover_tap_formulae(&paths, &DiscoveryOptions::default())?;
+        assert!(result.formulae.is_empty());
+        assert_eq!(result.diagnostics.len(), 2);
+        for (name, receipt) in [("malformed", malformed), ("unreadable", unreadable)] {
+            assert!(result.diagnostics.iter().any(|diagnostic| {
+                diagnostic.code == DiagnosticCode::InvalidPackageManifest
+                    && diagnostic.severity == Severity::Error
+                    && diagnostic.formula.as_deref() == Some(name)
+                    && diagnostic.path.as_deref() == Some(receipt.as_path())
+            }));
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn diagnoses_dangling_receipt_symlinks() -> TestResult {
+        let tmp = TempDir::new()?;
+        let paths = paths_for(&tmp, &tmp.path().join("brew"))?;
+        let opt_prefix = paths.brew_opt_dir().join("formula");
+        fs::create_dir_all(&opt_prefix)?;
+        let receipt = opt_prefix.join("INSTALL_RECEIPT.json");
+        std::os::unix::fs::symlink("missing.json", &receipt)?;
+
+        let result = discover_tap_formulae(&paths, &DiscoveryOptions::default())?;
+        assert!(result.formulae.is_empty());
+        assert_eq!(result.diagnostics.len(), 1);
+        let diagnostic = &result.diagnostics[0];
+        assert_eq!(diagnostic.code, DiagnosticCode::InvalidPackageManifest);
+        assert_eq!(diagnostic.severity, Severity::Error);
+        assert_eq!(diagnostic.formula.as_deref(), Some("formula"));
+        assert_eq!(diagnostic.path.as_deref(), Some(receipt.as_path()));
         Ok(())
     }
 

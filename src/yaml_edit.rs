@@ -1,26 +1,37 @@
 //! Lossless reconciler for the top-level `targets:` key of an OpenAPM `apm.yml` manifest.
 //!
-//! The editor is span-scoped: it locates the byte range of the top-level `targets:` value and
-//! rewrites only that range. Every byte outside the range (comments, key order, formatting, and
-//! all user keys) is copied verbatim. Every edit is then verified by a `yaml_serde` round-trip
-//! guard before it is returned. Layouts that the editor cannot rewrite exactly (anchors, tags,
-//! nested or multi-line items) fail closed with [`AppError::YamlEdit`].
+//! The editor is span-scoped: it locates the byte range of the top-level `targets:` value (or
+//! the legacy singular `target:` value) and rewrites only that range. Every byte outside the
+//! range (comments, key order, formatting, and all user keys) is copied verbatim. Every edit is
+//! then verified by a `yaml_serde` round-trip guard before it is returned. Layouts that the
+//! editor cannot rewrite exactly (anchors, tags, nested or multi-line items, flow sequences with
+//! internal comments) fail closed with [`AppError::YamlEdit`].
+//!
+//! OpenAPM 0.35.0 rejects `targets: []` and rejects a manifest that declares both `target:` and
+//! `targets:`. The editor therefore removes the declaration when no target remains, and it
+//! migrates a changed singular `target:` declaration to plural `targets:` in place.
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{ErrorKind, Write as _};
+use std::io::{ErrorKind, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use yaml_serde::{Mapping, Value};
 
 use crate::error::AppError;
+use crate::preflight::{FileIdentity, capture_file_identity};
+use crate::targets::HarnessId;
 
 const TARGETS_KEY: &str = "targets";
+/// Legacy singular key that OpenAPM still accepts (mutually exclusive with `targets:`).
+const LEGACY_TARGET_KEY: &str = "target";
 const DEFAULT_ITEM_PREFIX: &str = "  - ";
 const BARE_ALL_TARGET: &str = "all";
 /// Mapping keys that mark a `dependencies.apm` entry as a remote (network) source.
 const REMOTE_DEP_KEYS: &[&str] = &["git", "url", "repo", "repository", "source"];
+/// Top-level sections whose `apm` list OpenAPM resolves during `apm install`.
+const APM_DEPENDENCY_SECTIONS: &[&str] = &["dependencies", "devDependencies", "dev_dependencies"];
 
 /// Observed syntactic representation of `targets:` in an `apm.yml` manifest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,10 +49,45 @@ pub struct ApmManifestState {
     pub exists: bool,
     pub targets_style: Option<TargetsStyle>,
     pub targets: Vec<String>,
-    /// Local filesystem dependency paths under `dependencies.apm`.
+    /// Local filesystem dependency paths under `dependencies.apm`, `devDependencies.apm`, and
+    /// `dev_dependencies.apm`.
     pub local_apm_deps: Vec<String>,
-    /// Non-local/remote dependency specs under `dependencies.apm` (blocked under `--offline`).
+    /// Redacted locators of non-local/remote dependency entries in the same sections (blocked
+    /// under `--offline`). Each entry names the manifest field and index plus a safe hint
+    /// (for example `dependencies.apm[2] (url https://example.com)`); raw specs, credentials,
+    /// paths, and query strings are never stored.
     pub remote_apm_deps: Vec<String>,
+}
+
+/// Manifest bytes bound to the identity of the file they were read from (YAML-01).
+///
+/// [`write_apm_manifest_snapshot`] commits a reconciled rendering only if the manifest path
+/// still resolves to the same referent with the same `(dev, ino)` identity and content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApmManifestSnapshot {
+    /// Inspected state parsed from exactly [`Self::raw`].
+    pub state: ApmManifestState,
+    /// Raw manifest text, or `None` when the manifest did not exist at read time.
+    pub raw: Option<String>,
+    referent: PathBuf,
+    identity: Option<FileIdentity>,
+}
+
+impl ApmManifestSnapshot {
+    /// The resolved file that was read (the symlink target for a symlinked manifest).
+    #[must_use]
+    pub fn referent(&self) -> &Path {
+        &self.referent
+    }
+}
+
+/// Return true if `name` is a canonical OpenAPM target name (`HarnessId::apm_target_name`).
+#[must_use]
+pub fn is_known_apm_target(name: &str) -> bool {
+    HarnessId::ALL
+        .iter()
+        .filter_map(|harness| harness.apm_target_name())
+        .any(|known| known == name)
 }
 
 /// Target reconciliation strategy when editing `apm.yml` `targets:`.
@@ -64,25 +110,26 @@ pub struct ApmReconcileResult {
 
 /// Read and inspect an existing `apm.yml` manifest (missing file returns `exists: false`).
 pub fn inspect_apm_manifest(path: &Path) -> Result<ApmManifestState, AppError> {
-    let raw = match fs::read_to_string(path) {
-        Ok(raw) => raw,
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            return Ok(ApmManifestState {
-                path: path.to_path_buf(),
-                exists: false,
-                ..Default::default()
-            });
-        }
-        Err(err) => return Err(AppError::io(path, err)),
-    };
+    match fs::read_to_string(path) {
+        Ok(raw) => inspect_apm_manifest_str(path, &raw),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(missing_state(path)),
+        Err(err) => Err(AppError::io(path, err)),
+    }
+}
 
-    let root = parse_root_mapping(&raw)?;
-    let targets = extract_targets(root.get(TARGETS_KEY))?;
+/// Inspect manifest text `raw` that was read from `path` (no filesystem access).
+///
+/// Both the plural `targets:` key and the legacy singular `target:` key populate `targets`.
+/// A manifest that declares both keys fails closed, because OpenAPM rejects it.
+pub fn inspect_apm_manifest_str(path: &Path, raw: &str) -> Result<ApmManifestState, AppError> {
+    let root = parse_root_mapping(raw)?;
+    let key = declared_targets_key(&root)?;
+    let targets = extract_targets(root.get(key), key)?;
     // Style is informational: an undetectable layout yields `None` instead of an error, so
     // read-only callers (for example the `--offline` guard) still see the dependency lists.
-    let targets_style = locate_targets(&raw)
+    let targets_style = locate_targets(raw, key)
         .ok()
-        .filter(|location| location_matches(location, &root, &targets))
+        .filter(|location| location_matches(location, &root, key, &targets))
         .map(|location| location.style());
     let (local_apm_deps, remote_apm_deps) = classify_apm_dependencies(&root);
 
@@ -96,24 +143,80 @@ pub fn inspect_apm_manifest(path: &Path) -> Result<ApmManifestState, AppError> {
     })
 }
 
+/// Read `path` once and bind its text to the resolved referent and `(dev, ino)` identity.
+///
+/// A symlinked manifest resolves to its target. A dangling symlink or a missing file yields a
+/// snapshot with `raw: None` and `state.exists == false`.
+pub fn read_apm_manifest_snapshot(path: &Path) -> Result<ApmManifestSnapshot, AppError> {
+    let missing = |referent: PathBuf| ApmManifestSnapshot {
+        state: missing_state(path),
+        raw: None,
+        referent,
+        identity: None,
+    };
+    let referent = match resolve_write_target(path) {
+        Ok(referent) => referent,
+        Err(AppError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
+            return Ok(missing(path.to_path_buf()));
+        }
+        Err(err) => return Err(err),
+    };
+    let mut file = match fs::File::open(&referent) {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(missing(referent)),
+        Err(err) => return Err(AppError::io(&referent, err)),
+    };
+    let meta = file.metadata().map_err(|e| AppError::io(&referent, e))?;
+    if !meta.is_file() {
+        return Err(AppError::YamlEdit(format!(
+            "apm.yml referent `{}` is not a regular file",
+            referent.display()
+        )));
+    }
+    let mut raw = String::new();
+    file.read_to_string(&mut raw)
+        .map_err(|e| AppError::io(&referent, e))?;
+    let opened = identity_of(&meta);
+    if capture_file_identity(&referent)? != Some(opened) {
+        return Err(AppError::YamlEdit(format!(
+            "apm.yml `{}` was replaced while it was being read; retry",
+            referent.display()
+        )));
+    }
+    let state = inspect_apm_manifest_str(path, &raw)?;
+    Ok(ApmManifestSnapshot {
+        state,
+        raw: Some(raw),
+        referent,
+        identity: Some(opened),
+    })
+}
+
 /// Losslessly reconcile ONLY the `targets:` key in `original_yaml` using `yaml-edit`,
 /// preserving comments, formatting, and all user/non-tap entries, and verifying via
 /// `yaml_serde` round-trip parsing before returning.
+///
+/// When no target remains, the whole `targets:` (or legacy `target:`) declaration is removed;
+/// `targets: []` is never written. A changed legacy `target:` declaration is rewritten as
+/// `targets:` so the two keys never coexist.
 pub fn reconcile_apm_manifest(
     original_yaml: &str,
     mode: &TargetUpdateMode,
 ) -> Result<ApmReconcileResult, AppError> {
     let root = parse_root_mapping(original_yaml)?;
-    let previous_targets = extract_targets(root.get(TARGETS_KEY))?;
-    let location = locate_targets(original_yaml)?;
-    if !location_matches(&location, &root, &previous_targets) {
-        return Err(AppError::YamlEdit(
-            "cannot losslessly locate the top-level `targets:` entries in apm.yml".to_owned(),
-        ));
+    let key = declared_targets_key(&root)?;
+    let previous_targets = extract_targets(root.get(key), key)?;
+    let location = locate_targets(original_yaml, key)?;
+    if !location_matches(&location, &root, key, &previous_targets) {
+        return Err(AppError::YamlEdit(format!(
+            "cannot losslessly locate the top-level `{key}:` entries in apm.yml"
+        )));
     }
 
     let plan = plan_targets(&location, &previous_targets, mode)?;
-    if plan.updated == previous_targets {
+    let remove_declaration =
+        plan.updated.is_empty() && !matches!(location, TargetsLocation::Missing { .. });
+    if plan.updated == previous_targets && !remove_declaration {
         return Ok(ApmReconcileResult {
             changed: false,
             previous_targets,
@@ -121,8 +224,17 @@ pub fn reconcile_apm_manifest(
             rendered_yaml: original_yaml.to_owned(),
         });
     }
+    if let TargetsLocation::Inline {
+        has_comment: true, ..
+    } = location
+    {
+        return Err(AppError::YamlEdit(format!(
+            "apm.yml `{key}:` flow sequence contains comments that a rewrite would drop; \
+             move the comments outside the brackets or convert it to a block sequence"
+        )));
+    }
 
-    let rendered_yaml = render(original_yaml, &location, &plan);
+    let rendered_yaml = render(original_yaml, &location, &plan, key);
     verify_round_trip(&root, &rendered_yaml, &plan.updated)?;
 
     Ok(ApmReconcileResult {
@@ -136,16 +248,45 @@ pub fn reconcile_apm_manifest(
 /// Atomically persist reconciled YAML to `path` via sibling `NamedTempFile` rename.
 pub fn write_apm_manifest_atomic(path: &Path, rendered_yaml: &str) -> Result<(), AppError> {
     let target = resolve_write_target(path)?;
+    write_atomic_to(&target, rendered_yaml, None)
+}
+
+/// Atomically persist `rendered_yaml` over the manifest captured in `snapshot`.
+///
+/// Fails closed with [`AppError::YamlEdit`] if the manifest path was retargeted to another
+/// referent, or if the referent's identity or content changed since the snapshot was read.
+pub fn write_apm_manifest_snapshot(
+    snapshot: &ApmManifestSnapshot,
+    rendered_yaml: &str,
+) -> Result<(), AppError> {
+    let target = resolve_write_target(&snapshot.state.path)?;
+    verify_snapshot(snapshot, &target)?;
+    write_atomic_to(&target, rendered_yaml, Some(snapshot))
+}
+
+fn missing_state(path: &Path) -> ApmManifestState {
+    ApmManifestState {
+        path: path.to_path_buf(),
+        exists: false,
+        ..Default::default()
+    }
+}
+
+fn write_atomic_to(
+    target: &Path,
+    rendered_yaml: &str,
+    snapshot: Option<&ApmManifestSnapshot>,
+) -> Result<(), AppError> {
     let parent = match target.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
         _ => PathBuf::from("."),
     };
     ensure_private_dir(&parent)?;
 
-    let existing_permissions = match fs::metadata(&target) {
-        Ok(meta) => Some(meta.permissions()),
+    let existing = match fs::metadata(target) {
+        Ok(meta) => Some(meta),
         Err(err) if err.kind() == ErrorKind::NotFound => None,
-        Err(err) => return Err(AppError::io(&target, err)),
+        Err(err) => return Err(AppError::io(target, err)),
     };
 
     let mut tmp = tempfile::NamedTempFile::new_in(&parent).map_err(|e| AppError::io(&parent, e))?;
@@ -155,10 +296,96 @@ pub fn write_apm_manifest_atomic(path: &Path, rendered_yaml: &str) -> Result<(),
     tmp.as_file()
         .sync_all()
         .map_err(|e| AppError::io(tmp.path(), e))?;
-    apply_permissions(tmp.path(), existing_permissions)?;
-    tmp.persist(&target)
-        .map_err(|e| AppError::io(&target, e.error))?;
+    apply_permissions(tmp.path(), existing.as_ref().map(fs::Metadata::permissions))?;
+    preserve_ownership(tmp.path(), target, existing.as_ref())?;
+    // Re-check immediately before the rename to keep the conflict window minimal.
+    if let Some(snapshot) = snapshot {
+        verify_snapshot(snapshot, target)?;
+    }
+    tmp.persist(target)
+        .map_err(|e| AppError::io(target, e.error))?;
     sync_dir(&parent)
+}
+
+/// Fail closed if `target` is no longer the snapshot referent, or if its identity or bytes moved.
+fn verify_snapshot(snapshot: &ApmManifestSnapshot, target: &Path) -> Result<(), AppError> {
+    let conflict = |what: &str| {
+        AppError::YamlEdit(format!(
+            "refusing to write apm.yml `{}`: {what} since it was read; rerun to reconcile again",
+            snapshot.state.path.display()
+        ))
+    };
+    if target != snapshot.referent {
+        return Err(conflict(
+            "the manifest path was retargeted to a different file",
+        ));
+    }
+    if capture_file_identity(target)? != snapshot.identity {
+        return Err(conflict("the manifest file was replaced or removed"));
+    }
+    if let Some(raw) = &snapshot.raw {
+        let current = fs::read_to_string(target).map_err(|e| AppError::io(target, e))?;
+        if current != *raw {
+            return Err(conflict("the manifest content was modified concurrently"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn identity_of(meta: &fs::Metadata) -> FileIdentity {
+    use std::os::unix::fs::MetadataExt as _;
+    FileIdentity {
+        dev: meta.dev(),
+        ino: meta.ino(),
+    }
+}
+
+#[cfg(not(unix))]
+fn identity_of(_meta: &fs::Metadata) -> FileIdentity {
+    FileIdentity { dev: 0, ino: 0 }
+}
+
+/// Keep the replaced manifest's owner and group, or abort before the rename.
+#[cfg(unix)]
+fn preserve_ownership(
+    tmp: &Path,
+    target: &Path,
+    existing: Option<&fs::Metadata>,
+) -> Result<(), AppError> {
+    use std::os::unix::fs::MetadataExt as _;
+    let Some(existing) = existing else {
+        return Ok(());
+    };
+    let staged = fs::metadata(tmp).map_err(|e| AppError::io(tmp, e))?;
+    if staged.uid() != existing.uid() {
+        return Err(AppError::YamlEdit(format!(
+            "refusing to replace `{}`: its owner (uid {}) differs from the writer (uid {}); \
+             rerun as the file owner",
+            target.display(),
+            existing.uid(),
+            staged.uid()
+        )));
+    }
+    if staged.gid() != existing.gid() {
+        std::os::unix::fs::chown(tmp, None, Some(existing.gid())).map_err(|err| {
+            AppError::YamlEdit(format!(
+                "refusing to replace `{}`: cannot preserve its group (gid {}): {err}",
+                target.display(),
+                existing.gid()
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn preserve_ownership(
+    _tmp: &Path,
+    _target: &Path,
+    _existing: Option<&fs::Metadata>,
+) -> Result<(), AppError> {
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -181,40 +408,84 @@ fn parse_root_mapping(raw: &str) -> Result<Mapping, AppError> {
     }
 }
 
-fn extract_targets(value: Option<&Value>) -> Result<Vec<String>, AppError> {
+/// Pick the declared targets key. OpenAPM rejects `target:` together with `targets:`.
+fn declared_targets_key(root: &Mapping) -> Result<&'static str, AppError> {
+    match (
+        root.contains_key(TARGETS_KEY),
+        root.contains_key(LEGACY_TARGET_KEY),
+    ) {
+        (true, true) => Err(AppError::YamlEdit(
+            "apm.yml declares both `target:` and `targets:`; OpenAPM rejects this manifest. \
+             Keep only `targets:`"
+                .to_owned(),
+        )),
+        (false, true) => Ok(LEGACY_TARGET_KEY),
+        _ => Ok(TARGETS_KEY),
+    }
+}
+
+fn extract_targets(value: Option<&Value>, key: &str) -> Result<Vec<String>, AppError> {
     match value {
         None | Some(Value::Null) => Ok(Vec::new()),
+        // The legacy singular key accepts a comma-separated list (`target: claude,codex`).
+        Some(Value::String(single)) if key == LEGACY_TARGET_KEY => single
+            .split(',')
+            .map(|part| {
+                let part = part.trim();
+                if part.is_empty() {
+                    Err(AppError::YamlEdit(
+                        "apm.yml `target:` contains an empty entry".to_owned(),
+                    ))
+                } else {
+                    Ok(part.to_owned())
+                }
+            })
+            .collect(),
         Some(Value::String(single)) => Ok(vec![single.clone()]),
         Some(Value::Sequence(items)) => items
             .iter()
             .map(|item| match item {
                 Value::String(name) => Ok(name.clone()),
-                _ => Err(AppError::YamlEdit(
-                    "apm.yml `targets:` entries must be strings".to_owned(),
-                )),
+                _ => Err(AppError::YamlEdit(format!(
+                    "apm.yml `{key}:` entries must be strings"
+                ))),
             })
             .collect(),
-        Some(_) => Err(AppError::YamlEdit(
-            "apm.yml `targets:` must be a string or a sequence of strings".to_owned(),
-        )),
+        Some(_) => Err(AppError::YamlEdit(format!(
+            "apm.yml `{key}:` must be a string or a sequence of strings"
+        ))),
     }
 }
 
+/// Split APM dependency entries of every resolved section into local paths and redacted
+/// remote locators.
 fn classify_apm_dependencies(root: &Mapping) -> (Vec<String>, Vec<String>) {
     let mut local = Vec::new();
     let mut remote = Vec::new();
-    let Some(apm) = root.get("dependencies").and_then(|deps| deps.get("apm")) else {
-        return (local, remote);
-    };
-    let entries: Vec<&Value> = match apm {
-        Value::Null => Vec::new(),
-        Value::Sequence(items) => items.iter().collect(),
-        other => vec![other],
-    };
-    for entry in entries {
-        match classify_dependency(entry) {
-            DependencyKind::Local(spec) => local.push(spec),
-            DependencyKind::Remote(spec) => remote.push(spec),
+    for section in APM_DEPENDENCY_SECTIONS {
+        let Some(apm) = root.get(*section).and_then(|deps| deps.get("apm")) else {
+            continue;
+        };
+        let entries: Vec<(Option<usize>, &Value)> = match apm {
+            Value::Null => Vec::new(),
+            Value::Sequence(items) => items
+                .iter()
+                .enumerate()
+                .map(|(i, v)| (Some(i), v))
+                .collect(),
+            other => vec![(None, other)],
+        };
+        for (index, entry) in entries {
+            match classify_dependency(entry) {
+                DependencyKind::Local(spec) => local.push(spec),
+                DependencyKind::Remote(hint) => {
+                    let locator = index.map_or_else(
+                        || format!("{section}.apm"),
+                        |i| format!("{section}.apm[{i}]"),
+                    );
+                    remote.push(format!("{locator} ({hint})"));
+                }
+            }
         }
     }
     (local, remote)
@@ -222,32 +493,33 @@ fn classify_apm_dependencies(root: &Mapping) -> (Vec<String>, Vec<String>) {
 
 enum DependencyKind {
     Local(String),
+    /// A safe, redacted description of a remote entry (never the raw spec).
     Remote(String),
 }
 
-/// Classify one `dependencies.apm` entry. Unknown shapes are classified as remote so that the
+/// Classify one APM dependency entry. Unknown shapes are classified as remote so that the
 /// `--offline` guard fails closed.
 fn classify_dependency(entry: &Value) -> DependencyKind {
     match entry {
         Value::String(spec) if is_local_spec(spec) => DependencyKind::Local(spec.clone()),
-        Value::String(spec) => DependencyKind::Remote(spec.clone()),
+        Value::String(spec) => DependencyKind::Remote(describe_remote_spec(spec)),
         Value::Mapping(map) => {
             if let Some(key) = REMOTE_DEP_KEYS.iter().find(|key| map.contains_key(**key)) {
-                let spec = map
-                    .get(*key)
-                    .and_then(Value::as_str)
-                    .map_or_else(|| describe_value(entry), str::to_owned);
-                return DependencyKind::Remote(spec);
+                let hint = map.get(*key).and_then(Value::as_str).map_or_else(
+                    || format!("`{key}` mapping"),
+                    |spec| format!("`{key}` mapping, {}", describe_remote_spec(spec)),
+                );
+                return DependencyKind::Remote(hint);
             }
             if let Some(spec) = map.get("local").and_then(Value::as_str) {
                 return DependencyKind::Local(spec.to_owned());
             }
             match map.get("path").and_then(Value::as_str) {
                 Some(spec) if is_local_spec(spec) => DependencyKind::Local(spec.to_owned()),
-                _ => DependencyKind::Remote(describe_value(entry)),
+                _ => DependencyKind::Remote("unrecognized mapping".to_owned()),
             }
         }
-        other => DependencyKind::Remote(describe_value(other)),
+        _ => DependencyKind::Remote("unsupported value".to_owned()),
     }
 }
 
@@ -259,11 +531,42 @@ fn is_local_spec(spec: &str) -> bool {
             .any(|prefix| spec.starts_with(prefix))
 }
 
-fn describe_value(value: &Value) -> String {
-    yaml_serde::to_string(value).map_or_else(
-        |_| "<unrepresentable dependency>".to_owned(),
-        |text| text.trim().replace('\n', " "),
-    )
+/// Describe a remote spec without userinfo, path, query, or fragment.
+fn describe_remote_spec(spec: &str) -> String {
+    let spec = spec.trim();
+    if let Some((scheme, rest)) = spec.split_once("://") {
+        let authority = rest
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or("")
+            .rsplit('@')
+            .next()
+            .unwrap_or("");
+        let scheme_ok = !scheme.is_empty()
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+        let host_ok = !authority.is_empty()
+            && authority
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'));
+        return if scheme_ok && host_ok {
+            format!("url {scheme}://{authority}")
+        } else {
+            "url".to_owned()
+        };
+    }
+    // scp-like `user@host:path`: report only the host.
+    if let Some((_, after_at)) = spec.split_once('@')
+        && let Some((host, _)) = after_at.split_once(':')
+        && !host.is_empty()
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+    {
+        return format!("git host {host}");
+    }
+    "registry or shorthand reference".to_owned()
 }
 
 fn verify_round_trip(
@@ -274,7 +577,17 @@ fn verify_round_trip(
     let parsed = parse_root_mapping(rendered).map_err(|err| {
         AppError::YamlEdit(format!("reconciled apm.yml failed to re-parse: {err}"))
     })?;
-    let targets = extract_targets(parsed.get(TARGETS_KEY))?;
+    if parsed.contains_key(LEGACY_TARGET_KEY) {
+        return Err(AppError::YamlEdit(
+            "round-trip guard: reconciled apm.yml still declares legacy `target:`".to_owned(),
+        ));
+    }
+    if expected_targets.is_empty() && parsed.contains_key(TARGETS_KEY) {
+        return Err(AppError::YamlEdit(
+            "round-trip guard: empty `targets:` must be removed, not written".to_owned(),
+        ));
+    }
+    let targets = extract_targets(parsed.get(TARGETS_KEY), TARGETS_KEY)?;
     if targets != expected_targets {
         return Err(AppError::YamlEdit(format!(
             "round-trip guard: reconciled targets {targets:?} differ from expected {expected_targets:?}"
@@ -283,6 +596,7 @@ fn verify_round_trip(
     let without_targets = |mapping: &Mapping| {
         let mut copy = mapping.clone();
         copy.shift_remove(TARGETS_KEY);
+        copy.shift_remove(LEGACY_TARGET_KEY);
         copy
     };
     let before = without_targets(original_root);
@@ -389,6 +703,16 @@ fn validate_targets(targets: &[String]) -> Result<(), AppError> {
                 "APM target name {target:?} contains control characters"
             )));
         }
+        if !is_known_apm_target(target) {
+            let known: Vec<&str> = HarnessId::ALL
+                .iter()
+                .filter_map(|harness| harness.apm_target_name())
+                .collect();
+            return Err(AppError::YamlEdit(format!(
+                "unknown OpenAPM target {target:?}; expected one of: {}",
+                known.join(", ")
+            )));
+        }
     }
     Ok(())
 }
@@ -405,8 +729,14 @@ enum TargetsLocation {
     Block(BlockTargets),
     /// Inline value on the key line: flow sequence (`[a, b]`) or a single scalar.
     Inline {
+        /// Byte offset of the column-0 key token.
+        key_start: usize,
+        /// Byte offset just after the key token (including its `:`).
+        key_token_end: usize,
         value_start: usize,
         value_end: usize,
+        /// True when a flow sequence contains a `#` comment between its brackets.
+        has_comment: bool,
     },
 }
 
@@ -422,6 +752,8 @@ impl TargetsLocation {
 
 #[derive(Debug)]
 struct BlockTargets {
+    /// Byte offset of the column-0 key token.
+    key_start: usize,
     /// Byte offset just after the `targets:` token on the key line.
     key_token_end: usize,
     /// Byte offset just after the key line (including its newline, if any).
@@ -463,13 +795,18 @@ enum RegionLine {
     Other(String),
 }
 
-fn location_matches(location: &TargetsLocation, root: &Mapping, targets: &[String]) -> bool {
+fn location_matches(
+    location: &TargetsLocation,
+    root: &Mapping,
+    key: &str,
+    targets: &[String],
+) -> bool {
     match location {
-        TargetsLocation::Missing { .. } => !root.contains_key(TARGETS_KEY),
-        TargetsLocation::Block(block) => {
-            root.contains_key(TARGETS_KEY) && block.item_values() == targets
+        TargetsLocation::Missing { .. } => {
+            !root.contains_key(TARGETS_KEY) && !root.contains_key(LEGACY_TARGET_KEY)
         }
-        TargetsLocation::Inline { .. } => root.contains_key(TARGETS_KEY),
+        TargetsLocation::Block(block) => root.contains_key(key) && block.item_values() == targets,
+        TargetsLocation::Inline { .. } => root.contains_key(key),
     }
 }
 
@@ -493,25 +830,29 @@ fn is_comment_or_blank(content: &str) -> bool {
     trimmed.is_empty() || trimmed.starts_with('#')
 }
 
-/// Return the byte length of a column-0 `targets:` key token on `content`, if present.
-fn key_token_len(content: &str) -> Option<usize> {
-    ["targets:", "\"targets\":", "'targets':"]
-        .iter()
-        .find_map(|token| {
-            let rest = content.strip_prefix(token)?;
-            (rest.is_empty() || rest.starts_with([' ', '\t'])).then_some(token.len())
-        })
+/// Return the byte length of a column-0 `<key>:` token on `content`, if present.
+fn key_token_len(content: &str, key: &str) -> Option<usize> {
+    [
+        format!("{key}:"),
+        format!("\"{key}\":"),
+        format!("'{key}':"),
+    ]
+    .iter()
+    .find_map(|token| {
+        let rest = content.strip_prefix(token.as_str())?;
+        (rest.is_empty() || rest.starts_with([' ', '\t'])).then_some(token.len())
+    })
 }
 
-fn locate_targets(raw: &str) -> Result<TargetsLocation, AppError> {
+fn locate_targets(raw: &str, key: &str) -> Result<TargetsLocation, AppError> {
     let lines = split_lines(raw);
     let mut found: Option<(usize, usize, usize)> = None;
     for (idx, (start, line)) in lines.iter().enumerate() {
-        if let Some(len) = key_token_len(strip_eol(line)) {
+        if let Some(len) = key_token_len(strip_eol(line), key) {
             if found.is_some() {
-                return Err(AppError::YamlEdit(
-                    "apm.yml declares `targets:` more than once".to_owned(),
-                ));
+                return Err(AppError::YamlEdit(format!(
+                    "apm.yml declares `{key}:` more than once"
+                )));
             }
             found = Some((idx, *start, len));
         }
@@ -528,40 +869,46 @@ fn locate_targets(raw: &str) -> Result<TargetsLocation, AppError> {
     let value = after_key.trim_start();
     let value_start = start + token_len + (after_key.len() - value.len());
 
+    let key_token_end = start + token_len;
     if value.is_empty() || value.starts_with('#') {
-        return locate_block(&lines, idx, start + token_len, start + key_line.len());
+        return locate_block(&lines, idx, start, key_token_end, start + key_line.len());
     }
     if value.starts_with('[') {
-        let close = find_flow_close(raw, value_start).ok_or_else(|| {
-            AppError::YamlEdit("unterminated `targets:` flow sequence in apm.yml".to_owned())
+        let (close, has_comment) = find_flow_close(raw, value_start).ok_or_else(|| {
+            AppError::YamlEdit(format!("unterminated `{key}:` flow sequence in apm.yml"))
         })?;
         let value_end = close + 1;
         ensure_line_tail_is_comment(raw, value_end)?;
         return Ok(TargetsLocation::Inline {
+            key_start: start,
+            key_token_end,
             value_start,
             value_end,
+            has_comment,
         });
     }
     if value.starts_with(['{', '&', '*', '!', '|', '>', '?', '-']) {
-        return Err(AppError::YamlEdit(
-            "unsupported apm.yml `targets:` value form (mapping, anchor, alias, tag, or block scalar)"
-                .to_owned(),
-        ));
+        return Err(AppError::YamlEdit(format!(
+            "unsupported apm.yml `{key}:` value form (mapping, anchor, alias, tag, or block scalar)"
+        )));
     }
-    let (_, consumed) = parse_scalar_token(value).ok_or_else(|| {
-        AppError::YamlEdit("unparseable apm.yml `targets:` scalar value".to_owned())
-    })?;
+    let (_, consumed) = parse_scalar_token(value)
+        .ok_or_else(|| AppError::YamlEdit(format!("unparseable apm.yml `{key}:` scalar value")))?;
     let value_end = value_start + consumed;
     ensure_line_tail_is_comment(raw, value_end)?;
     Ok(TargetsLocation::Inline {
+        key_start: start,
+        key_token_end,
         value_start,
         value_end,
+        has_comment: false,
     })
 }
 
 fn locate_block(
     lines: &[(usize, &str)],
     key_idx: usize,
+    key_start: usize,
     key_token_end: usize,
     key_line_end: usize,
 ) -> Result<TargetsLocation, AppError> {
@@ -602,6 +949,7 @@ fn locate_block(
     }
 
     Ok(TargetsLocation::Block(BlockTargets {
+        key_start,
         key_token_end,
         key_line_end,
         region_end,
@@ -698,10 +1046,12 @@ fn find_comment_start(s: &str) -> Option<usize> {
 }
 
 /// Find the byte index of the `]` matching the `[` at `open`, honoring quotes and comments.
-fn find_flow_close(raw: &str, open: usize) -> Option<usize> {
+/// The flag reports whether a `#` comment occurs between the brackets.
+fn find_flow_close(raw: &str, open: usize) -> Option<(usize, bool)> {
     let tail = raw.get(open..)?;
     let mut depth = 0usize;
     let (mut in_single, mut in_double, mut escaped, mut in_comment) = (false, false, false, false);
+    let mut has_comment = false;
     let mut prev_ws = true;
     for (offset, ch) in tail.char_indices() {
         if in_comment {
@@ -730,12 +1080,15 @@ fn find_flow_close(raw: &str, open: usize) -> Option<usize> {
         match ch {
             '"' => in_double = true,
             '\'' => in_single = true,
-            '#' if prev_ws => in_comment = true,
+            '#' if prev_ws => {
+                in_comment = true;
+                has_comment = true;
+            }
             '[' | '{' => depth += 1,
             ']' | '}' => {
                 depth = depth.checked_sub(1)?;
                 if depth == 0 {
-                    return Some(open + offset);
+                    return Some((open + offset, has_comment));
                 }
             }
             _ => {}
@@ -777,11 +1130,18 @@ fn missing_insert_offset(lines: &[(usize, &str)], total_len: usize) -> usize {
 // Rendering
 // ---------------------------------------------------------------------------------------------
 
-fn render(raw: &str, location: &TargetsLocation, plan: &TargetPlan) -> String {
+/// Render the edited manifest. `key` is the declared key; a legacy `target:` token is always
+/// rewritten as `targets:`. An empty `plan.updated` removes the declaration entirely.
+fn render(raw: &str, location: &TargetsLocation, plan: &TargetPlan, key: &str) -> String {
     let newline = if raw.contains("\r\n") { "\r\n" } else { "\n" };
     let mut out = String::with_capacity(raw.len() + 64);
     match location {
         TargetsLocation::Missing { insert_at } => {
+            if plan.updated.is_empty() {
+                // Never write `targets: []`; an absent key already means "no targets".
+                out.push_str(raw);
+                return out;
+            }
             let (head, tail) = raw.split_at(*insert_at);
             out.push_str(head);
             if !out.is_empty() && !out.ends_with('\n') {
@@ -789,45 +1149,73 @@ fn render(raw: &str, location: &TargetsLocation, plan: &TargetPlan) -> String {
             }
             out.push_str(TARGETS_KEY);
             out.push(':');
-            if plan.updated.is_empty() {
-                out.push_str(" []");
-                out.push_str(newline);
-            } else {
-                out.push_str(newline);
-                for target in &plan.updated {
-                    push_item(&mut out, DEFAULT_ITEM_PREFIX, target, newline);
-                }
+            out.push_str(newline);
+            for target in &plan.updated {
+                push_item(&mut out, DEFAULT_ITEM_PREFIX, target, newline);
             }
             out.push_str(tail);
         }
         TargetsLocation::Inline {
+            key_start,
+            key_token_end,
             value_start,
             value_end,
+            ..
         } => {
-            out.push_str(&raw[..*value_start]);
+            out.push_str(&raw[..*key_start]);
+            if plan.updated.is_empty() {
+                // Drop the whole declaration line (value and trailing comment).
+                out.push_str(&raw[line_end_after(raw, *value_end)..]);
+                return out;
+            }
+            push_key_token(&mut out, raw, *key_start, *key_token_end, key);
+            out.push_str(&raw[*key_token_end..*value_start]);
             out.push_str(&render_flow(&plan.updated));
             out.push_str(&raw[*value_end..]);
         }
-        TargetsLocation::Block(block) => render_block(raw, block, plan, newline, &mut out),
+        TargetsLocation::Block(block) => render_block(raw, block, plan, key, newline, &mut out),
     }
     out
+}
+
+/// Byte offset just past the line that contains `from` (including its newline, if any).
+fn line_end_after(raw: &str, from: usize) -> usize {
+    raw.get(from..)
+        .and_then(|tail| tail.find('\n'))
+        .map_or(raw.len(), |idx| from + idx + 1)
+}
+
+/// Emit the key token, renaming a legacy `target:` declaration to `targets:`.
+fn push_key_token(out: &mut String, raw: &str, key_start: usize, key_token_end: usize, key: &str) {
+    if key == TARGETS_KEY {
+        out.push_str(&raw[key_start..key_token_end]);
+    } else {
+        out.push_str(TARGETS_KEY);
+        out.push(':');
+    }
 }
 
 fn render_block(
     raw: &str,
     block: &BlockTargets,
     plan: &TargetPlan,
+    key: &str,
     newline: &str,
     out: &mut String,
 ) {
+    out.push_str(&raw[..block.key_start]);
     if plan.updated.is_empty() {
-        // `targets:` with no items parses as null; write an explicit empty flow sequence.
-        out.push_str(&raw[..block.key_token_end]);
-        out.push_str(" []");
-        out.push_str(&raw[block.key_token_end..block.key_line_end]);
-    } else {
-        out.push_str(&raw[..block.key_line_end]);
+        // Remove the key line and every item; keep user comment and blank lines verbatim.
+        for line in &block.lines {
+            if let RegionLine::Other(text) = line {
+                out.push_str(&with_newline(text, newline));
+            }
+        }
+        out.push_str(&raw[block.region_end..]);
+        return;
     }
+    push_key_token(out, raw, block.key_start, block.key_token_end, key);
+    out.push_str(&raw[block.key_token_end..block.key_line_end]);
 
     let mut region: Vec<String> = Vec::new();
     let mut insert_pos = 0usize;
@@ -998,7 +1386,7 @@ mod tests {
 
     fn reparse_targets(rendered: &str) -> Result<Vec<String>, AppError> {
         let root = parse_root_mapping(rendered)?;
-        extract_targets(root.get(TARGETS_KEY))
+        extract_targets(root.get(TARGETS_KEY), TARGETS_KEY)
     }
 
     const MISSING: &str = "\
@@ -1099,44 +1487,190 @@ dependencies:
     #[test]
     fn block_sequence_at_key_indent_and_crlf_are_preserved() -> TestResult {
         let raw = "targets:\r\n- claude\r\n- codex\r\nname: x\r\n";
-        let res = reconcile_apm_manifest(raw, &replace(&["claude", "kimi"]))?;
+        let res = reconcile_apm_manifest(raw, &replace(&["claude", "cursor"]))?;
         assert_eq!(
             res.rendered_yaml,
-            "targets:\r\n- claude\r\n- kimi\r\nname: x\r\n"
+            "targets:\r\n- claude\r\n- cursor\r\nname: x\r\n"
         );
         Ok(())
     }
 
+    /// APM-01: removing the last target removes the declaration; `targets: []` is never written.
     #[test]
-    fn replace_with_empty_list_writes_empty_flow_sequence() -> TestResult {
+    fn replace_with_empty_list_removes_targets_declaration() -> TestResult {
         let res = reconcile_apm_manifest(BLOCK, &replace(&[]))?;
         assert!(res.changed);
         assert!(res.updated_targets.is_empty());
-        assert!(res.rendered_yaml.contains(
-            "targets: []   # managed by aitools-skills\n  # interleaved comment\ndependencies:"
+        let expected = "\
+# header
+name: x
+  # interleaved comment
+dependencies:
+  apm:
+    - ./pkg
+# footer
+";
+        assert_eq!(res.rendered_yaml, expected);
+        let root = parse_root_mapping(&res.rendered_yaml)?;
+        assert!(!root.contains_key(TARGETS_KEY));
+        assert!(!root.contains_key(LEGACY_TARGET_KEY));
+        assert!(root.contains_key("name") && root.contains_key("dependencies"));
+
+        let flow = "# top\nname: x\ntargets: [claude, codex] # t\nversion: 2\n# bottom\n";
+        let res = reconcile_apm_manifest(flow, &replace(&[]))?;
+        assert_eq!(res.rendered_yaml, "# top\nname: x\nversion: 2\n# bottom\n");
+
+        let at_eof = "name: x\ntargets: [claude]";
+        let res = reconcile_apm_manifest(at_eof, &replace(&[]))?;
+        assert_eq!(res.rendered_yaml, "name: x\n");
+
+        // A pre-existing invalid `targets: []` (or null) is removed rather than kept.
+        for raw in ["name: x\ntargets: []\n", "name: x\ntargets:\n"] {
+            let res = reconcile_apm_manifest(raw, &replace(&[]))?;
+            assert!(res.changed, "{raw:?}");
+            assert_eq!(res.rendered_yaml, "name: x\n");
+        }
+        Ok(())
+    }
+
+    /// APM-02: the legacy singular `target:` key is read, migrated, removed, and never
+    /// coexists with `targets:`.
+    #[test]
+    fn legacy_singular_target_key_is_supported() -> TestResult {
+        let tmp = TempDir::new()?;
+        let path = tmp.path().join("apm.yml");
+        fs::write(&path, "name: x\ntarget: claude,codex # legacy\n")?;
+        let state = inspect_apm_manifest(&path)?;
+        assert_eq!(state.targets, names(&["claude", "codex"]));
+        assert_eq!(state.targets_style, Some(TargetsStyle::Flow));
+
+        let raw = "name: x\ntarget: claude # legacy\nversion: 1\n";
+        let res = reconcile_apm_manifest(raw, &TargetUpdateMode::Union(names(&["codex"])))?;
+        assert_eq!(res.previous_targets, names(&["claude"]));
+        assert_eq!(
+            res.rendered_yaml,
+            "name: x\ntargets: [claude, codex] # legacy\nversion: 1\n"
+        );
+
+        let block = "target:\n  - claude\n  - codex\nname: x\n";
+        let res = reconcile_apm_manifest(block, &replace(&["codex"]))?;
+        assert_eq!(res.rendered_yaml, "targets:\n  - codex\nname: x\n");
+
+        let res = reconcile_apm_manifest(raw, &replace(&[]))?;
+        assert_eq!(res.rendered_yaml, "name: x\nversion: 1\n");
+
+        // Unchanged legacy declarations are left as written.
+        let res = reconcile_apm_manifest(raw, &replace(&["claude"]))?;
+        assert!(!res.changed);
+        assert_eq!(res.rendered_yaml, raw);
+
+        let both = "target: claude\ntargets: [codex]\n";
+        assert!(matches!(
+            reconcile_apm_manifest(both, &replace(&["codex"])),
+            Err(AppError::YamlEdit(_))
         ));
-        assert!(reparse_targets(&res.rendered_yaml)?.is_empty());
+        fs::write(&path, both)?;
+        assert!(matches!(
+            inspect_apm_manifest(&path),
+            Err(AppError::YamlEdit(_))
+        ));
+        Ok(())
+    }
+
+    /// APM-02: new target values must be canonical OpenAPM target names.
+    #[test]
+    fn unknown_target_names_fail_closed() -> TestResult {
+        for bad in [
+            "kimi",
+            "qwen",
+            "antigravity-ide",
+            "Claude",
+            "claud",
+            "a b",
+            "",
+        ] {
+            assert!(
+                matches!(
+                    reconcile_apm_manifest(BLOCK, &replace(&["claude", bad])),
+                    Err(AppError::YamlEdit(_))
+                ),
+                "{bad:?} must be rejected"
+            );
+            assert!(matches!(
+                reconcile_apm_manifest(BLOCK, &TargetUpdateMode::Union(names(&[bad]))),
+                Err(AppError::YamlEdit(_))
+            ));
+        }
+        for good in [
+            "agent-skills",
+            "claude",
+            "codex",
+            "copilot",
+            "cursor",
+            "gemini",
+            "windsurf",
+            "vscode",
+            "opencode",
+            "antigravity",
+            "kiro",
+            "grok-build",
+            "hermes",
+        ] {
+            assert!(is_known_apm_target(good), "{good}");
+        }
+        // Unrecognized user targets already in the file survive a union.
+        let user = "targets: [my-custom]\n";
+        let res = reconcile_apm_manifest(user, &TargetUpdateMode::Union(names(&["claude"])))?;
+        assert_eq!(res.rendered_yaml, "targets: [my-custom, claude]\n");
+        Ok(())
+    }
+
+    /// YAML-02: a flow sequence with internal comments is never silently rewritten.
+    #[test]
+    fn flow_sequence_with_internal_comments_fails_closed() -> TestResult {
+        let multiline = "targets: [\n  claude,  # c1\n  codex\n]\nname: y\n";
+        for mode in [
+            replace(&["codex", "gemini"]),
+            replace(&[]),
+            TargetUpdateMode::Union(names(&["cursor"])),
+        ] {
+            assert!(
+                matches!(
+                    reconcile_apm_manifest(multiline, &mode),
+                    Err(AppError::YamlEdit(_))
+                ),
+                "{mode:?}"
+            );
+        }
+        // No change needed: the file is returned untouched.
+        let res = reconcile_apm_manifest(multiline, &replace(&["claude", "codex"]))?;
+        assert!(!res.changed);
+
+        // `#` inside a quoted item is not a comment.
+        let quoted = "targets: [\"x #y\", codex]  # tail\n";
+        let res = reconcile_apm_manifest(quoted, &replace(&["codex"]))?;
+        assert_eq!(res.rendered_yaml, "targets: [codex]  # tail\n");
         Ok(())
     }
 
     #[test]
     fn state3_flow_sequence_updates_and_round_trips() -> TestResult {
         let raw = "name: x\ntargets: [claude, codex]  # flow comment\nversion: 2\n";
-        let res = reconcile_apm_manifest(raw, &replace(&["codex", "kimi"]))?;
+        let res = reconcile_apm_manifest(raw, &replace(&["codex", "gemini"]))?;
         assert_eq!(
             res.rendered_yaml,
-            "name: x\ntargets: [codex, kimi]  # flow comment\nversion: 2\n"
+            "name: x\ntargets: [codex, gemini]  # flow comment\nversion: 2\n"
         );
         assert_eq!(
             reparse_targets(&res.rendered_yaml)?,
-            names(&["codex", "kimi"])
+            names(&["codex", "gemini"])
         );
 
         let quoted = "targets: [\"claude\", 'codex']\n";
         let res = reconcile_apm_manifest(quoted, &replace(&["claude"]))?;
         assert_eq!(res.rendered_yaml, "targets: [claude]\n");
 
-        let multiline = "targets: [\n  claude,  # c1\n  codex\n]\nname: y\n";
+        let multiline = "targets: [\n  claude,\n  codex\n]\nname: y\n";
         let res = reconcile_apm_manifest(multiline, &replace(&["codex", "gemini"]))?;
         assert_eq!(res.rendered_yaml, "targets: [codex, gemini]\nname: y\n");
 
@@ -1190,11 +1724,15 @@ scripts:
                 "../mapped-local-2",
             ])
         );
-        assert_eq!(state.remote_apm_deps.len(), 4);
-        assert_eq!(state.remote_apm_deps[0], "microsoft/apm-sample-package");
-        assert_eq!(state.remote_apm_deps[1], "https://example.com/org/repo.git");
-        assert_eq!(state.remote_apm_deps[2], "git@github.com:org/private.git");
-        assert!(state.remote_apm_deps[3].contains("unknown-shape"));
+        assert_eq!(
+            state.remote_apm_deps,
+            names(&[
+                "dependencies.apm[4] (registry or shorthand reference)",
+                "dependencies.apm[5] (url https://example.com)",
+                "dependencies.apm[6] (`git` mapping, git host github.com)",
+                "dependencies.apm[9] (unrecognized mapping)",
+            ])
+        );
 
         fs::write(&path, BLOCK)?;
         let state = inspect_apm_manifest(&path)?;
@@ -1208,12 +1746,126 @@ scripts:
         assert!(state.targets.is_empty());
         assert_eq!(
             state.remote_apm_deps,
-            names(&["microsoft/apm-sample-package"])
+            names(&["dependencies.apm[1] (registry or shorthand reference)"])
         );
 
         let missing = inspect_apm_manifest(&tmp.path().join("absent.yml"))?;
         assert!(!missing.exists);
         assert_eq!(missing.targets_style, None);
+        Ok(())
+    }
+
+    /// APM-05 / APM-06: development dependency sections are inspected, and remote entries are
+    /// reported only as redacted locators.
+    #[test]
+    fn dev_dependencies_are_inspected_and_remote_specs_redacted() -> TestResult {
+        let tmp = TempDir::new()?;
+        let path = tmp.path().join("apm.yml");
+        let raw = "\
+dependencies:
+  apm:
+    - ./prod-local
+devDependencies:
+  apm:
+    - ./dev-local
+    - https://user:s3cr3t@git.example.com/org/private.git?token=abc
+    - git: https://ci:hunter2@host.example/x.git
+dev_dependencies:
+  apm: deploy@ci.example:org/repo.git
+";
+        fs::write(&path, raw)?;
+        let state = inspect_apm_manifest(&path)?;
+        assert_eq!(
+            state.local_apm_deps,
+            names(&["./prod-local", "./dev-local"])
+        );
+        assert_eq!(
+            state.remote_apm_deps,
+            names(&[
+                "devDependencies.apm[1] (url https://git.example.com)",
+                "devDependencies.apm[2] (`git` mapping, url https://host.example)",
+                "dev_dependencies.apm (git host ci.example)",
+            ])
+        );
+        let joined = state.remote_apm_deps.join(" ");
+        for secret in ["s3cr3t", "abc", "hunter2", "user", "deploy", "org/"] {
+            assert!(!joined.contains(secret), "leaked {secret}: {joined}");
+        }
+        Ok(())
+    }
+
+    /// YAML-01: the commit is bound to the snapshot's referent, identity, and content.
+    #[test]
+    fn snapshot_write_rejects_concurrent_modification() -> TestResult {
+        let tmp = TempDir::new()?;
+        let path = tmp.path().join("apm.yml");
+        fs::write(&path, "targets: [claude]\n")?;
+
+        let snapshot = read_apm_manifest_snapshot(&path)?;
+        assert_eq!(snapshot.raw.as_deref(), Some("targets: [claude]\n"));
+        assert_eq!(snapshot.state.targets, names(&["claude"]));
+        write_apm_manifest_snapshot(&snapshot, "targets: [codex]\n")?;
+        assert_eq!(fs::read_to_string(&path)?, "targets: [codex]\n");
+
+        // In-place content change after the read.
+        let snapshot = read_apm_manifest_snapshot(&path)?;
+        fs::write(&path, "targets: [gemini]\n")?;
+        assert!(matches!(
+            write_apm_manifest_snapshot(&snapshot, "targets: [cursor]\n"),
+            Err(AppError::YamlEdit(_))
+        ));
+        assert_eq!(fs::read_to_string(&path)?, "targets: [gemini]\n");
+
+        // Replacement by another inode with identical bytes.
+        let snapshot = read_apm_manifest_snapshot(&path)?;
+        let other = tmp.path().join("other.yml");
+        fs::write(&other, "targets: [gemini]\n")?;
+        fs::rename(&other, &path)?;
+        assert!(matches!(
+            write_apm_manifest_snapshot(&snapshot, "targets: [cursor]\n"),
+            Err(AppError::YamlEdit(_))
+        ));
+
+        // Removal after the read.
+        let snapshot = read_apm_manifest_snapshot(&path)?;
+        fs::remove_file(&path)?;
+        assert!(matches!(
+            write_apm_manifest_snapshot(&snapshot, "targets: [cursor]\n"),
+            Err(AppError::YamlEdit(_))
+        ));
+        assert!(!path.exists());
+
+        let missing = read_apm_manifest_snapshot(&path)?;
+        assert!(!missing.state.exists);
+        assert!(missing.raw.is_none());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_write_rejects_symlink_retarget() -> TestResult {
+        let tmp = TempDir::new()?;
+        let first = tmp.path().join("first.yml");
+        let second = tmp.path().join("second.yml");
+        fs::write(&first, "targets: [claude]\n")?;
+        fs::write(&second, "targets: [claude]\n")?;
+        let link = tmp.path().join("apm.yml");
+        std::os::unix::fs::symlink(&first, &link)?;
+
+        let snapshot = read_apm_manifest_snapshot(&link)?;
+        assert_eq!(snapshot.referent(), fs::canonicalize(&first)?);
+        fs::remove_file(&link)?;
+        std::os::unix::fs::symlink(&second, &link)?;
+        assert!(matches!(
+            write_apm_manifest_snapshot(&snapshot, "targets: [codex]\n"),
+            Err(AppError::YamlEdit(_))
+        ));
+        assert_eq!(fs::read_to_string(&first)?, "targets: [claude]\n");
+        assert_eq!(fs::read_to_string(&second)?, "targets: [claude]\n");
+
+        let dangling = tmp.path().join("dangling.yml");
+        std::os::unix::fs::symlink(tmp.path().join("nowhere.yml"), &dangling)?;
+        assert!(!read_apm_manifest_snapshot(&dangling)?.state.exists);
         Ok(())
     }
 
@@ -1280,11 +1932,15 @@ scripts:
 
     #[test]
     fn special_target_names_are_quoted() -> TestResult {
-        let res = reconcile_apm_manifest("targets: []\n", &replace(&["yes", "1.5", "a b"]))?;
-        assert_eq!(res.rendered_yaml, "targets: [\"yes\", \"1.5\", \"a b\"]\n");
+        assert_eq!(
+            render_flow(&names(&["yes", "1.5", "a b", "grok-build"])),
+            "[\"yes\", \"1.5\", \"a b\", grok-build]"
+        );
+        let res = reconcile_apm_manifest("targets: []\n", &replace(&["grok-build", "kiro"]))?;
+        assert_eq!(res.rendered_yaml, "targets: [grok-build, kiro]\n");
         assert_eq!(
             reparse_targets(&res.rendered_yaml)?,
-            names(&["yes", "1.5", "a b"])
+            names(&["grok-build", "kiro"])
         );
         Ok(())
     }

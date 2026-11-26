@@ -153,22 +153,26 @@ impl AppPaths {
         let home = non_empty_path(env.get_os("HOME")).ok_or_else(|| {
             AppError::PathResolution("HOME environment variable is unset or empty".to_owned())
         })?;
+        let home = anchor_configured_path(&home, cwd, "HOME")?;
+        let env_path = |key: &str| {
+            non_empty_path(env.get_os(key))
+                .map(|path| anchor_configured_path(&path, cwd, key))
+                .transpose()
+        };
 
         let default_config_home = home.join(".config");
-        let explicit_xdg_config = non_empty_path(env.get_os("XDG_CONFIG_HOME"));
+        let explicit_xdg_config = env_path("XDG_CONFIG_HOME")?;
         let custom_xdg_config_home = explicit_xdg_config
             .as_ref()
             .is_some_and(|dir| dir != &default_config_home);
         let xdg_config_home = explicit_xdg_config.unwrap_or(default_config_home);
 
-        let xdg_state_home = non_empty_path(env.get_os("XDG_STATE_HOME"))
-            .unwrap_or_else(|| home.join(".local").join("state"));
-        let xdg_cache_home =
-            non_empty_path(env.get_os("XDG_CACHE_HOME")).unwrap_or_else(|| home.join(".cache"));
-        let xdg_data_home = non_empty_path(env.get_os("XDG_DATA_HOME"))
-            .unwrap_or_else(|| home.join(".local").join("share"));
+        let xdg_state_home =
+            env_path("XDG_STATE_HOME")?.unwrap_or_else(|| home.join(".local/state"));
+        let xdg_cache_home = env_path("XDG_CACHE_HOME")?.unwrap_or_else(|| home.join(".cache"));
+        let xdg_data_home = env_path("XDG_DATA_HOME")?.unwrap_or_else(|| home.join(".local/share"));
 
-        let opencode_skills_dir_override = non_empty_path(env.get_os("OPENCODE_SKILLS_DIR"));
+        let opencode_skills_dir_override = env_path("OPENCODE_SKILLS_DIR")?;
 
         let (brew_prefix, brew_prefix_source) = resolve_brew_prefix(
             cli_brew_prefix,
@@ -177,6 +181,12 @@ impl AppPaths {
             brew_probe,
             well_known_prefixes,
         );
+        let brew_prefix_label = match brew_prefix_source {
+            BrewPrefixSource::CliFlag => "--brew-prefix",
+            BrewPrefixSource::EnvVar => "HOMEBREW_PREFIX",
+            _ => "Homebrew prefix",
+        };
+        let brew_prefix = anchor_configured_path(&brew_prefix, cwd, brew_prefix_label)?;
 
         let project_dir = match cli_project_dir {
             Some(dir) if dir.is_absolute() => dir.to_path_buf(),
@@ -287,6 +297,24 @@ impl AppPaths {
 
 fn non_empty_path(value: Option<OsString>) -> Option<PathBuf> {
     value.filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+fn anchor_configured_path(path: &Path, cwd: &Path, label: &str) -> Result<PathBuf, AppError> {
+    let anchored = cwd.join(path);
+    if anchored
+        .components()
+        .any(|component| component == Component::ParentDir)
+    {
+        return Err(AppError::PathResolution(format!(
+            "{label} contains a parent-directory component"
+        )));
+    }
+    if !anchored.is_absolute() {
+        return Err(AppError::PathResolution(format!(
+            "cannot resolve {label} to an absolute path"
+        )));
+    }
+    Ok(anchored.components().collect())
 }
 
 fn resolve_brew_prefix<F>(
@@ -462,6 +490,81 @@ mod tests {
             resolved.user_ledger_file(),
             state.join("aitools-skills").join("ledger-user.json")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn anchors_relative_overrides_to_cwd_without_resolving_opt()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let cwd = tmp.path();
+        #[cfg(unix)]
+        {
+            fs::create_dir_all(cwd.join("cli-brew/opt"))?;
+            fs::create_dir_all(cwd.join("cli-brew/Cellar/formula/1"))?;
+            std::os::unix::fs::symlink("../Cellar/formula/1", cwd.join("cli-brew/opt/alias"))?;
+        }
+        let env = MapEnv::new()
+            .with("HOME", "user")
+            .with("HOMEBREW_PREFIX", "env-brew")
+            .with("XDG_CONFIG_HOME", "./user/.config")
+            .with("XDG_STATE_HOME", "state")
+            .with("XDG_CACHE_HOME", "cache")
+            .with("XDG_DATA_HOME", "data")
+            .with("OPENCODE_SKILLS_DIR", "opencode/./skills");
+        let resolved = AppPaths::resolve_with(
+            Some(Path::new("cli-brew/opt/alias")),
+            None,
+            cwd,
+            None,
+            &env,
+            || None,
+            &[],
+        )?;
+        assert_eq!(resolved.brew_prefix, cwd.join("cli-brew/opt/alias"));
+        assert_eq!(resolved.brew_prefix_source, BrewPrefixSource::CliFlag);
+        assert_eq!(resolved.home, cwd.join("user"));
+        assert_eq!(resolved.xdg_config_home, cwd.join("user/.config"));
+        assert!(!resolved.custom_xdg_config_home);
+        assert_eq!(resolved.xdg_state_home, cwd.join("state"));
+        assert_eq!(resolved.xdg_cache_home, cwd.join("cache"));
+        assert_eq!(resolved.xdg_data_home, cwd.join("data"));
+        assert_eq!(
+            resolved.opencode_skills_dir_override,
+            Some(cwd.join("opencode/skills"))
+        );
+
+        let resolved = AppPaths::resolve_with(None, None, cwd, None, &env, || None, &[])?;
+        assert_eq!(resolved.brew_prefix, cwd.join("env-brew"));
+        assert_eq!(resolved.brew_prefix_source, BrewPrefixSource::EnvVar);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_parent_components_in_configured_paths() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let cwd = tmp.path();
+        let base_env = MapEnv::new().with("HOME", "home");
+        for key in [
+            "HOME",
+            "HOMEBREW_PREFIX",
+            "XDG_CONFIG_HOME",
+            "XDG_STATE_HOME",
+            "XDG_CACHE_HOME",
+            "XDG_DATA_HOME",
+            "OPENCODE_SKILLS_DIR",
+        ] {
+            let env = base_env.clone().with(key, "missing/../path");
+            assert!(matches!(
+                AppPaths::resolve_with(None, None, cwd, None, &env, || None, &[]),
+                Err(AppError::PathResolution(message)) if message.contains(key)
+            ));
+        }
+        let bad_prefix = cwd.join("missing/../brew");
+        assert!(matches!(
+            AppPaths::resolve_with(Some(&bad_prefix), None, cwd, None, &base_env, || None, &[]),
+            Err(AppError::PathResolution(message)) if message.contains("--brew-prefix")
+        ));
         Ok(())
     }
 

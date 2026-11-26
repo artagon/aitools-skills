@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 use serde::{Deserialize, Serialize};
@@ -12,15 +12,46 @@ use crate::ledger::BackendKind;
 use crate::paths::{AppPaths, EnvLookup};
 use crate::targets::Scope;
 use crate::yaml_edit::{
-    ApmManifestState, TargetUpdateMode, inspect_apm_manifest, reconcile_apm_manifest,
-    write_apm_manifest_atomic,
+    ApmManifestState, TargetUpdateMode, inspect_apm_manifest, is_known_apm_target,
+    read_apm_manifest_snapshot, reconcile_apm_manifest, write_apm_manifest_snapshot,
 };
 
 const APM_PROGRAM: &str = "apm";
 const LEGACY_SKILL_PATHS_FLAG: &str = "--legacy-skill-paths";
+/// OpenAPM's `--force` relaxes collision and security checks; the registrar never forwards it.
+const FORCE_FLAG: &str = "--force";
 const TARGET_FLAG: &str = "--target";
 const BARE_ALL_TARGET: &str = "all";
 const STDERR_SNIPPET_CHARS: usize = 800;
+const REDACTED: &str = "<redacted>";
+/// Key fragments whose `key=value` / `key: value` values are always redacted.
+const SENSITIVE_KEY_FRAGMENTS: &[&str] = &[
+    "token",
+    "password",
+    "passwd",
+    "secret",
+    "apikey",
+    "api_key",
+    "api-key",
+    "auth",
+    "credential",
+    "private-key",
+    "private_key",
+];
+/// Words whose following token is a credential (`Bearer <token>`, `Basic <b64>`).
+const SENSITIVE_SCHEME_WORDS: &[&str] = &["bearer", "basic", "token"];
+/// Well-known credential prefixes (GitHub, GitLab, Slack).
+const SECRET_PREFIXES: &[&str] = &[
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "glpat-",
+    "xoxb-",
+    "xoxp-",
+];
 /// Environment variables forwarded to the `apm --version` probe (everything else is cleared).
 const PROBE_ENV_ALLOWLIST: &[&str] = &[
     "PATH",
@@ -189,11 +220,15 @@ impl ApmBackend {
         if !self.offline || state.remote_apm_deps.is_empty() {
             return Ok(());
         }
-        let message = format!(
-            "--offline forbids remote `dependencies.apm` entries in `{}`: {}",
+        // `remote_apm_deps` holds field locators and safe hints only; redact again as a
+        // defense-in-depth measure so no credential can reach diagnostics.
+        let count = state.remote_apm_deps.len();
+        let message = redact_sensitive_text(&format!(
+            "--offline forbids {count} remote APM dependenc{} in `{}`: {}",
+            if count == 1 { "y" } else { "ies" },
             state.path.display(),
             state.remote_apm_deps.join(", ")
-        );
+        ));
         Err(AppError::Operational {
             command: command.to_owned(),
             message: message.clone(),
@@ -268,6 +303,27 @@ impl ApmBackend {
                 source_path, scope, ..
             } => {
                 let invocation = prune_invocation(paths, *scope, source_path)?;
+                // Retry safety: `apm uninstall` exits 1 when the declaration is already gone
+                // (for example after a mid-migration failure), so verify presence first.
+                let manifest = scope_manifest(paths, *scope);
+                let state = inspect_apm_manifest(&manifest)?;
+                if !state.exists {
+                    return Ok(result(
+                        action,
+                        ActionStatus::Skipped,
+                        format!(
+                            "`{}` does not exist; already absent from apm.yml",
+                            manifest.display()
+                        ),
+                    ));
+                }
+                if !manifest_declares_package(&state, source_path, paths, *scope) {
+                    return Ok(result(
+                        action,
+                        ActionStatus::Skipped,
+                        "already absent from apm.yml",
+                    ));
+                }
                 self.run(paths, &invocation)?;
                 Ok(result(
                     action,
@@ -310,10 +366,7 @@ impl ApmBackend {
                         "zero APM workload (no packages or no targets); skipped `apm install`",
                     ));
                 };
-                let manifest = match scope {
-                    Scope::User => paths.user_apm_manifest(),
-                    Scope::Project => paths.project_apm_manifest(),
-                };
+                let manifest = scope_manifest(paths, *scope);
                 if self.offline {
                     let state = inspect_apm_manifest(&manifest)?;
                     self.ensure_offline_safe(&state, "apm install")?;
@@ -341,9 +394,10 @@ impl ApmBackend {
         trigger_install: bool,
     ) -> Result<ActionResult, AppError> {
         validate_targets(desired_targets)?;
-        let state = inspect_apm_manifest(manifest_path)?;
-        self.ensure_offline_safe(&state, "apm install")?;
-        if !state.exists {
+        // YAML-01: read once; inspect, guard, reconcile, and commit from this one snapshot.
+        let snapshot = read_apm_manifest_snapshot(manifest_path)?;
+        self.ensure_offline_safe(&snapshot.state, "apm install")?;
+        let Some(raw) = snapshot.raw.as_deref() else {
             return Ok(result(
                 action,
                 ActionStatus::Skipped,
@@ -352,13 +406,12 @@ impl ApmBackend {
                     manifest_path.display()
                 ),
             ));
-        }
+        };
 
-        let raw = fs::read_to_string(manifest_path).map_err(|e| AppError::io(manifest_path, e))?;
         let reconciled =
-            reconcile_apm_manifest(&raw, &TargetUpdateMode::Replace(desired_targets.to_vec()))?;
+            reconcile_apm_manifest(raw, &TargetUpdateMode::Replace(desired_targets.to_vec()))?;
         if reconciled.changed {
-            write_apm_manifest_atomic(manifest_path, &reconciled.rendered_yaml)?;
+            write_apm_manifest_snapshot(&snapshot, &reconciled.rendered_yaml)?;
         }
 
         let mut notes = vec![if reconciled.changed {
@@ -462,6 +515,73 @@ fn result(action: &SyncAction, status: ActionStatus, detail: impl Into<String>) 
     }
 }
 
+fn scope_manifest(paths: &AppPaths, scope: Scope) -> PathBuf {
+    match scope {
+        Scope::User => paths.user_apm_manifest(),
+        Scope::Project => paths.project_apm_manifest(),
+    }
+}
+
+/// True if any local APM dependency in `state` resolves to `source_path`.
+///
+/// Matching is deliberately permissive (lexical match against every plausible base directory,
+/// or equal canonical paths) so that a genuine declaration is never misread as absent.
+fn manifest_declares_package(
+    state: &ApmManifestState,
+    source_path: &Path,
+    paths: &AppPaths,
+    scope: Scope,
+) -> bool {
+    let wanted = normalize_lexical(source_path);
+    let wanted_canonical = fs::canonicalize(source_path).ok();
+    let manifest_dir = state
+        .path
+        .parent()
+        .map_or_else(|| paths.home.clone(), Path::to_path_buf);
+    let invocation_dir = match scope {
+        Scope::User => paths.home.clone(),
+        Scope::Project => paths.project_dir.clone(),
+    };
+    state.local_apm_deps.iter().any(|dep| {
+        let spec = dep.trim();
+        let spec = spec.strip_prefix("file://").unwrap_or(spec);
+        let candidates: Vec<PathBuf> = if spec == "~" {
+            vec![paths.home.clone()]
+        } else if let Some(rest) = spec.strip_prefix("~/") {
+            vec![paths.home.join(rest)]
+        } else if Path::new(spec).is_absolute() {
+            vec![PathBuf::from(spec)]
+        } else {
+            vec![manifest_dir.join(spec), invocation_dir.join(spec)]
+        };
+        candidates.iter().any(|candidate| {
+            normalize_lexical(candidate) == wanted
+                || wanted_canonical
+                    .as_ref()
+                    .is_some_and(|canon| fs::canonicalize(candidate).ok().as_ref() == Some(canon))
+        })
+    })
+}
+
+/// Lexically normalize `path` (drop `.`, fold `..`) without touching the filesystem.
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else {
+                    out.push(component);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 fn prune_invocation(
     paths: &AppPaths,
     scope: Scope,
@@ -515,6 +635,11 @@ fn validate_targets(targets: &[String]) -> Result<(), AppError> {
         if malformed {
             return Err(AppError::Apm(format!("invalid APM target name {target:?}")));
         }
+        if !is_known_apm_target(target) {
+            return Err(AppError::Apm(format!(
+                "unknown OpenAPM target {target:?}; refusing to pass it to `apm`"
+            )));
+        }
     }
     Ok(())
 }
@@ -530,7 +655,8 @@ fn validate_positional(path: &Path) -> Result<(), AppError> {
     Ok(())
 }
 
-/// Final fail-closed check: no `--legacy-skill-paths`, no bare `all` target in any form.
+/// Final fail-closed check: no `--legacy-skill-paths`, no `--force`, no bare `all` target in
+/// any form.
 fn guard_argv(args: &[OsString]) -> Result<(), AppError> {
     let mut expect_target_value = false;
     for arg in args {
@@ -538,6 +664,12 @@ fn guard_argv(args: &[OsString]) -> Result<(), AppError> {
         if text == LEGACY_SKILL_PATHS_FLAG || text.starts_with("--legacy-skill-paths=") {
             return Err(AppError::Apm(
                 "refusing to pass `--legacy-skill-paths` to `apm`".to_owned(),
+            ));
+        }
+        if text == FORCE_FLAG || text.starts_with("--force=") || text == "-f" {
+            return Err(AppError::Apm(
+                "refusing to pass `--force` to `apm`; it relaxes OpenAPM collision and security checks"
+                    .to_owned(),
             ));
         }
         let target_value = if expect_target_value {
@@ -590,8 +722,10 @@ fn spawn_output(command: &mut Command, label: &str) -> Result<Output, AppError> 
     })
 }
 
+/// Redacted, length-bounded child stderr. Redaction runs before truncation so a cut can never
+/// expose part of a credential that the full-text pass would have matched.
 fn stderr_snippet(stderr: &[u8]) -> String {
-    let text = String::from_utf8_lossy(stderr);
+    let text = redact_sensitive_text(&String::from_utf8_lossy(stderr));
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return "<no stderr>".to_owned();
@@ -603,6 +737,134 @@ fn stderr_snippet(stderr: &[u8]) -> String {
     } else {
         trimmed.to_owned()
     }
+}
+
+/// Scrub credentials from free text before it reaches errors or diagnostics.
+///
+/// Redacts URL userinfo (`://user:pass@` -> `://<redacted>@`), query strings
+/// (`?a=b` -> `?<redacted>`), values of sensitive `key=value` / `key: value` pairs,
+/// `Bearer`/`Basic`/`token` credentials, and well-known token prefixes. Whitespace is preserved.
+fn redact_sensitive_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut redact_next = false;
+    let mut rest = s;
+    while !rest.is_empty() {
+        let ws_len = rest.len() - rest.trim_start().len();
+        out.push_str(&rest[..ws_len]);
+        rest = &rest[ws_len..];
+        let token_len = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let token = &rest[..token_len];
+        rest = &rest[token_len..];
+        if token.is_empty() {
+            continue;
+        }
+        if redact_next {
+            // `Authorization: Bearer <token>`: keep the scheme word, redact what follows it.
+            if is_scheme_word(token) {
+                out.push_str(token);
+            } else {
+                out.push_str(REDACTED);
+                redact_next = false;
+            }
+            continue;
+        }
+        let (redacted, wants_next) = redact_token(token);
+        out.push_str(&redacted);
+        redact_next = wants_next;
+    }
+    out
+}
+
+fn bare_lower(token: &str) -> String {
+    token
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | '<' | '>' | ','))
+        .to_ascii_lowercase()
+}
+
+fn is_scheme_word(token: &str) -> bool {
+    SENSITIVE_SCHEME_WORDS.contains(&bare_lower(token).as_str())
+}
+
+/// Redact one whitespace-free token; the flag asks the caller to redact the next token.
+fn redact_token(token: &str) -> (String, bool) {
+    let lower = bare_lower(token);
+    // `Bearer` alone is unambiguous; `Basic`/`token` only count after an auth key.
+    if lower == "bearer" {
+        return (token.to_owned(), true);
+    }
+    if SECRET_PREFIXES
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+    {
+        return (REDACTED.to_owned(), false);
+    }
+    let token = redact_url_parts(token);
+    // `key=value` or `key:value` (but not a `scheme://` separator).
+    if let Some(sep) = token.find(['=', ':'])
+        && !token[sep..].starts_with("://")
+    {
+        let key = token[..sep]
+            .trim_start_matches(['-', '"', '\''])
+            .trim_end_matches(['"', '\''])
+            .to_ascii_lowercase();
+        // Only identifier-like keys count, so a path such as `/home/author/x:` never matches.
+        let identifier = !key.is_empty()
+            && key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+        if identifier
+            && SENSITIVE_KEY_FRAGMENTS
+                .iter()
+                .any(|fragment| key.contains(fragment))
+        {
+            let value = &token[sep + 1..];
+            return if value.is_empty() {
+                (token, true)
+            } else {
+                (format!("{}{REDACTED}", &token[..=sep]), false)
+            };
+        }
+    }
+    (token, false)
+}
+
+/// Redact URL userinfo and every query string inside one whitespace-free token.
+fn redact_url_parts(token: &str) -> String {
+    let mut out = String::with_capacity(token.len());
+    let mut rest = token;
+    // Userinfo: `scheme://user:pass@host` -> `scheme://<redacted>@host`.
+    while let Some(idx) = rest.find("://") {
+        let authority_start = idx + 3;
+        out.push_str(&rest[..authority_start]);
+        let after = &rest[authority_start..];
+        let authority_len = after
+            .find(['/', '?', '#', '"', '\'', '<', '>'])
+            .unwrap_or(after.len());
+        let authority = &after[..authority_len];
+        if let Some(at) = authority.rfind('@') {
+            out.push_str(REDACTED);
+            out.push_str(&authority[at..]);
+        } else {
+            out.push_str(authority);
+        }
+        rest = &after[authority_len..];
+    }
+    out.push_str(rest);
+
+    // Query strings: `?anything` up to a quote -> `?<redacted>`.
+    let mut redacted = String::with_capacity(out.len());
+    let mut rest = out.as_str();
+    while let Some(idx) = rest.find('?') {
+        redacted.push_str(&rest[..=idx]);
+        let after = &rest[idx + 1..];
+        let query_len = after.find(['"', '\'']).unwrap_or(after.len());
+        if query_len > 0 {
+            redacted.push_str(REDACTED);
+        }
+        rest = &after[query_len..];
+    }
+    redacted.push_str(rest);
+    redacted
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -904,6 +1166,16 @@ dependencies:
         Ok(())
     }
 
+    fn declare_pkg_in_both_scopes(fx: &Fixture, pkg: &Path) -> TestResult {
+        let body = format!(
+            "targets: [claude]\ndependencies:\n  apm:\n    - {}\n",
+            pkg.display()
+        );
+        write_user_manifest(fx, &body)?;
+        fs::write(fx.paths.project_apm_manifest(), body)?;
+        Ok(())
+    }
+
     #[test]
     fn prune_runs_uninstall_with_isolated_env_per_scope() -> TestResult {
         let fx = fixture()?;
@@ -911,6 +1183,7 @@ dependencies:
             .paths
             .brew_prefix
             .join("opt/demo-skills/share/demo-skills");
+        declare_pkg_in_both_scopes(&fx, &pkg)?;
         let results = fx.backend.apply_phase(
             &fx.paths,
             ActionPhase::PruneApm,
@@ -989,16 +1262,267 @@ dependencies:
         assert_eq!(results[0].status, ActionStatus::Skipped);
         assert_eq!(calls(&fx.log)?.len(), 1);
 
-        // Zero targets remain: write `targets: []` but never run `apm install`.
+        // APM-01: zero targets remain: remove `targets:` (never `targets: []`) and never run
+        // `apm install`.
         fx.backend.apply_phase(
             &fx.paths,
             ActionPhase::ReconcileApmTargets,
             &[reconcile(&manifest, &[], true, Scope::User)],
             false,
         )?;
-        assert!(fs::read_to_string(&manifest)?.contains("targets: []\n"));
+        let rendered = fs::read_to_string(&manifest)?;
+        assert!(!rendered.contains("targets"), "got {rendered:?}");
+        assert!(rendered.starts_with("# user manifest\nname: user-skills\ndependencies:\n"));
         assert_eq!(calls(&fx.log)?.len(), 1);
         Ok(())
+    }
+
+    #[test]
+    fn reconcile_migrates_legacy_singular_target_key() -> TestResult {
+        let fx = fixture()?;
+        let manifest = write_user_manifest(&fx, "name: legacy\ntarget: claude\n")?;
+        fx.backend.apply_phase(
+            &fx.paths,
+            ActionPhase::ReconcileApmTargets,
+            &[reconcile(
+                &manifest,
+                &["claude", "codex"],
+                false,
+                Scope::User,
+            )],
+            false,
+        )?;
+        assert_eq!(
+            fs::read_to_string(&manifest)?,
+            "name: legacy\ntargets: [claude, codex]\n"
+        );
+
+        // Both keys present: OpenAPM rejects this, so fail closed without writing.
+        let both = "target: claude\ntargets: [codex]\n";
+        write_user_manifest(&fx, both)?;
+        let err = fx.backend.apply_phase(
+            &fx.paths,
+            ActionPhase::ReconcileApmTargets,
+            &[reconcile(&manifest, &["claude"], false, Scope::User)],
+            false,
+        );
+        assert!(matches!(err, Err(AppError::YamlEdit(_))), "got {err:?}");
+        assert_eq!(fs::read_to_string(&manifest)?, both);
+
+        // Unknown target names never reach the manifest or `apm`.
+        assert!(matches!(
+            fx.backend.apply_phase(
+                &fx.paths,
+                ActionPhase::ReconcileApmTargets,
+                &[reconcile(&manifest, &["claud"], false, Scope::User)],
+                false,
+            ),
+            Err(AppError::Apm(_))
+        ));
+        assert!(calls(&fx.log)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn reconcile_writes_through_symlinked_manifest_snapshot() -> TestResult {
+        let fx = fixture()?;
+        let real = fx.root.join("dotfiles-apm.yml");
+        fs::write(&real, "targets: [claude, codex]\n")?;
+        fs::create_dir_all(fx.paths.user_apm_dir())?;
+        let link = fx.paths.user_apm_manifest();
+        std::os::unix::fs::symlink(&real, &link)?;
+        fx.backend.apply_phase(
+            &fx.paths,
+            ActionPhase::ReconcileApmTargets,
+            &[reconcile(&link, &["codex"], false, Scope::User)],
+            false,
+        )?;
+        assert!(fs::symlink_metadata(&link)?.file_type().is_symlink());
+        assert_eq!(fs::read_to_string(&real)?, "targets: [codex]\n");
+        Ok(())
+    }
+
+    #[test]
+    fn prune_skips_when_package_already_absent_from_manifest() -> TestResult {
+        let fx = fixture_with_exit(1)?;
+        let pkg = fx
+            .paths
+            .brew_prefix
+            .join("opt/demo-skills/share/demo-skills");
+
+        // No manifest at all: skip cleanly.
+        let results = fx.backend.apply_phase(
+            &fx.paths,
+            ActionPhase::PruneApm,
+            &[prune(&pkg, Scope::User)],
+            false,
+        )?;
+        assert_eq!(results[0].status, ActionStatus::Skipped);
+        assert!(
+            results[0]
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("already absent from apm.yml"))
+        );
+
+        // Manifest exists but no longer declares the package (retry after a failed migration).
+        write_user_manifest(
+            &fx,
+            "targets: [claude]\ndependencies:\n  apm:\n    - ./other\n",
+        )?;
+        let results = fx.backend.apply_phase(
+            &fx.paths,
+            ActionPhase::PruneApm,
+            &[prune(&pkg, Scope::User)],
+            false,
+        )?;
+        assert_eq!(results[0].status, ActionStatus::Skipped);
+        assert_eq!(
+            results[0].detail.as_deref(),
+            Some("already absent from apm.yml")
+        );
+        assert!(
+            calls(&fx.log)?.is_empty(),
+            "absent package must not spawn apm"
+        );
+
+        // Still declared (non-normalized spelling): the genuine uninstall failure propagates.
+        let spelled = format!(
+            "dependencies:\n  apm:\n    - {}/./share/../share/demo-skills/\n",
+            pkg.parent()
+                .and_then(Path::parent)
+                .ok_or("missing parent")?
+                .display()
+        );
+        write_user_manifest(&fx, &spelled)?;
+        assert!(matches!(
+            fx.backend.apply_phase(
+                &fx.paths,
+                ActionPhase::PruneApm,
+                &[prune(&pkg, Scope::User)],
+                false,
+            ),
+            Err(AppError::Apm(_))
+        ));
+        assert_eq!(calls(&fx.log)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn offline_guard_sees_dev_dependencies_and_never_echoes_secrets() -> TestResult {
+        let mut fx = fixture()?;
+        fx.backend.offline = true;
+        let manifest = write_user_manifest(
+            &fx,
+            "targets: [claude]\n\
+             dependencies:\n  apm:\n    - ./local\n\
+             devDependencies:\n  apm:\n    - https://user:s3cr3t@git.example.com/org/repo.git?token=abc123\n    - git: https://ci:hunter2@host.example/x.git\n",
+        )?;
+        let pkg = fx.paths.brew_prefix.join("opt/a-skills/share/a-skills");
+        for (phase, action) in [
+            (
+                ActionPhase::InstallApm,
+                install(std::slice::from_ref(&pkg), &["claude"], Scope::User, false),
+            ),
+            (
+                ActionPhase::ReconcileApmTargets,
+                reconcile(&manifest, &["claude", "codex"], true, Scope::User),
+            ),
+        ] {
+            match fx.backend.apply_phase(&fx.paths, phase, &[action], false) {
+                Err(err @ AppError::Operational { .. }) => {
+                    let rendered = format!("{err} {:?}", err.diagnostics());
+                    assert_eq!(err.diagnostics()[0].code, DiagnosticCode::OfflineRemoteDeps);
+                    assert!(rendered.contains("2 remote APM dependencies"), "{rendered}");
+                    assert!(rendered.contains("devDependencies.apm[0]"), "{rendered}");
+                    assert!(rendered.contains("devDependencies.apm[1]"), "{rendered}");
+                    for secret in ["s3cr3t", "abc123", "hunter2", "user:", "org/repo"] {
+                        assert!(!rendered.contains(secret), "leaked {secret}: {rendered}");
+                    }
+                }
+                other => return Err(format!("expected offline failure, got {other:?}").into()),
+            }
+        }
+        assert!(calls(&fx.log)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn redact_sensitive_text_scrubs_credentials() {
+        let cases = [
+            (
+                "fatal: could not read https://user:ghp_abc@github.com/org/repo.git?x=1&token=t",
+                "fatal: could not read https://<redacted>@github.com/org/repo.git?<redacted>",
+            ),
+            (
+                "Authorization: Bearer abc.def.ghi next",
+                "Authorization: Bearer <redacted> next",
+            ),
+            (
+                "header Authorization: token xyz",
+                "header Authorization: token <redacted>",
+            ),
+            ("--password=hunter2 ok", "--password=<redacted> ok"),
+            ("api_key: \"k-123\"", "api_key: <redacted>"),
+            ("leaked ghp_0123456789abcdef here", "leaked <redacted> here"),
+            (
+                "plain error: file not found?",
+                "plain error: file not found?",
+            ),
+            (
+                "ssh://git@host.example:22/x",
+                "ssh://<redacted>@host.example:22/x",
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(redact_sensitive_text(input), expected, "input {input:?}");
+        }
+    }
+
+    #[test]
+    fn non_zero_exit_stderr_is_redacted() -> TestResult {
+        let tmp = TempDir::new()?;
+        let root = fs::canonicalize(tmp.path())?;
+        let stub = write_stub(
+            &root.join("bin"),
+            "#!/bin/sh\necho 'clone failed for https://bot:s3cr3t@git.example.com/p.git?sig=zz' >&2\nexit 1\n",
+        )?;
+        let mut fx = fixture()?;
+        fx.backend.binary_path = Some(stub);
+        let pkg = fx.paths.brew_prefix.join("opt/a-skills/share/a-skills");
+        match fx.backend.apply_phase(
+            &fx.paths,
+            ActionPhase::InstallApm,
+            &[install(
+                std::slice::from_ref(&pkg),
+                &["claude"],
+                Scope::User,
+                false,
+            )],
+            false,
+        ) {
+            Err(AppError::Apm(message)) => {
+                assert!(message.contains("https://<redacted>@git.example.com/p.git?<redacted>"));
+                assert!(!message.contains("s3cr3t") && !message.contains("sig=zz"));
+            }
+            other => return Err(format!("expected AppError::Apm, got {other:?}").into()),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn force_is_never_forwarded_to_apm() {
+        for forbidden in ["--force", "--force=true", "-f"] {
+            assert!(
+                matches!(
+                    guard_argv(&["install".into(), "-g".into(), forbidden.into()]),
+                    Err(AppError::Apm(_))
+                ),
+                "{forbidden} must be rejected"
+            );
+        }
+        assert!(guard_argv(&["install".into(), "-g".into(), "/opt/x".into()]).is_ok());
+        assert!(validate_positional(Path::new("--force")).is_err());
     }
 
     #[test]
@@ -1215,6 +1739,7 @@ dependencies:
     fn non_zero_apm_exit_propagates_stderr_and_missing_binary_is_typed() -> TestResult {
         let fx = fixture_with_exit(5)?;
         let pkg = fx.paths.brew_prefix.join("opt/a-skills/share/a-skills");
+        declare_pkg_in_both_scopes(&fx, &pkg)?;
         match fx.backend.apply_phase(
             &fx.paths,
             ActionPhase::PruneApm,

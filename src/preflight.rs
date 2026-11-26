@@ -147,22 +147,28 @@ pub fn classify_destination(
     dest_path: &Path,
     ledger: Option<&Ledger>,
 ) -> Result<DestOrigin, AppError> {
+    if let Some(path) = std::iter::once(dest_path)
+        .chain(paths.opencode_skills_dir_override.as_deref())
+        .find(|path| has_parent_component(path))
+    {
+        return Ok(DestOrigin::SymlinkedAncestor {
+            ancestor: path.to_path_buf(),
+        });
+    }
     let absolute_dest: PathBuf = absolute(dest_path)
         .map_err(|err| AppError::io(dest_path, err))?
         .components()
         .collect();
-    if matches!(
-        absolute_dest.components().next_back(),
-        Some(Component::ParentDir)
-    ) {
-        return Err(AppError::PathResolution(format!(
-            "destination ends in a parent-directory component: {}",
-            dest_path.display()
-        )));
-    }
+    let opencode_override = paths
+        .opencode_skills_dir_override
+        .as_ref()
+        .map(|root| absolute(root).map_err(|err| AppError::io(root, err)))
+        .transpose()?;
+    let in_opencode_override =
+        opencode_override.is_some_and(|root| absolute_dest.starts_with(root));
     let trusted_roots = [&paths.home, &paths.project_dir, &paths.xdg_config_home]
         .into_iter()
-        .filter(|root| !root.as_os_str().is_empty())
+        .filter(|root| !in_opencode_override && !root.as_os_str().is_empty())
         .map(|root| absolute(root).map_err(|err| AppError::io(root, err)))
         .collect::<Result<Vec<_>, _>>()?;
     let mut ancestors = Vec::new();
@@ -172,22 +178,10 @@ pub fn classify_destination(
         }
         ancestors.push(ancestor);
     }
-    // Inspect from the trusted root outward before touching a descendant of any symlink.
-    let mut depth = 0;
+    // Explicit OpenCode overrides are inspected from the filesystem root.
     for ancestor in ancestors.into_iter().rev() {
-        if ancestor.file_name().is_none() {
-            if depth == 0 {
-                return Err(AppError::PathResolution(format!(
-                    "destination leaves its trusted root: {}",
-                    dest_path.display()
-                )));
-            }
-            depth -= 1;
-        } else {
-            depth += 1;
-        }
         match fs::symlink_metadata(ancestor) {
-            Ok(meta) if meta.is_symlink() => {
+            Ok(meta) if meta.is_symlink() && !is_macos_system_alias(ancestor) => {
                 return Ok(DestOrigin::SymlinkedAncestor {
                     ancestor: ancestor.to_path_buf(),
                 });
@@ -206,13 +200,25 @@ pub fn classify_destination(
     if meta.is_symlink() {
         let link_target =
             fs::read_link(&absolute_dest).map_err(|err| AppError::io(dest_path, err))?;
-        let resolved_target = normalize_lexically(&absolute_dest.with_file_name(&link_target));
-        let is_in_brew = is_homebrew_target(paths, &resolved_target)?;
+        let (resolved, broken) = match absolute_dest.canonicalize() {
+            Ok(target) => (Some(target), false),
+            Err(err) if err.kind() == ErrorKind::NotFound => (
+                resolve_with_missing_suffix(&absolute_dest.with_file_name(&link_target)),
+                true,
+            ),
+            Err(_) => (None, true),
+        };
+        let is_in_brew = resolved
+            .as_ref()
+            .is_some_and(|target| is_homebrew_target(paths, target, broken));
         let owner = deployment_owner(ledger, dest_path, BackendKind::Symlink, |recorded| {
             // A stale path-only record cannot establish ownership of a foreign replacement.
-            recorded.map_or(is_in_brew, |recorded| recorded == link_target)
+            recorded.map_or(is_in_brew, |recorded| {
+                recorded == link_target
+                    && resolved.is_some()
+                    && (is_in_brew || !has_parent_component(&link_target))
+            })
         });
-        let broken = fs::metadata(&absolute_dest).is_err();
         if capture_file_identity(&absolute_dest)? != identity {
             return Err(AppError::io(
                 dest_path,
@@ -256,32 +262,60 @@ pub fn classify_destination(
     Ok(DestOrigin::UnmanagedFile { identity })
 }
 
-fn is_homebrew_target(paths: &AppPaths, resolved_target: &Path) -> Result<bool, AppError> {
-    for brew_root in [paths.brew_opt_dir(), paths.brew_cellar_dir()] {
-        let brew_root = absolute(&brew_root).map_err(|err| AppError::io(brew_root, err))?;
-        if resolved_target.starts_with(normalize_lexically(&brew_root))
-            || brew_root
-                .canonicalize()
-                .is_ok_and(|canonical| resolved_target.starts_with(canonical))
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+fn has_parent_component(path: &Path) -> bool {
+    path.components()
+        .any(|component| component == Component::ParentDir)
 }
 
-fn normalize_lexically(path: &Path) -> PathBuf {
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                normalized.pop();
+fn is_macos_system_alias(path: &Path) -> bool {
+    if !cfg!(target_os = "macos") {
+        return false;
+    }
+    let expected = match path.to_str() {
+        Some("/var") => Path::new("/private/var"),
+        Some("/tmp") => Path::new("/private/tmp"),
+        _ => return false,
+    };
+    fs::read_link(path).is_ok_and(|target| path.with_file_name(target) == expected)
+}
+
+fn is_homebrew_target(paths: &AppPaths, resolved_target: &Path, broken: bool) -> bool {
+    [paths.brew_opt_dir(), paths.brew_cellar_dir()]
+        .iter()
+        .filter_map(|root| {
+            if broken {
+                resolve_with_missing_suffix(&absolute(root).ok()?)
+            } else {
+                root.canonicalize().ok()
             }
-            _ => normalized.push(component),
+        })
+        .any(|root| resolved_target.starts_with(root))
+}
+
+fn resolve_with_missing_suffix(path: &Path) -> Option<PathBuf> {
+    if has_parent_component(path) {
+        return None;
+    }
+    let mut current = PathBuf::new();
+    let mut components = path.components();
+    while let Some(component) = components.next() {
+        current.push(component);
+        if !matches!(component, Component::Normal(_)) {
+            continue;
+        }
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.is_symlink() => current = current.canonicalize().ok()?,
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                let mut resolved = current.parent()?.canonicalize().ok()?;
+                resolved.push(component);
+                resolved.push(components.as_path());
+                return Some(resolved);
+            }
+            Err(_) => return None,
         }
     }
-    normalized
+    current.canonicalize().ok()
 }
 
 fn deployment_owner<'a>(
@@ -387,7 +421,6 @@ fn select_skills(
     for formula in discovery.formulae.values() {
         for bundle in &formula.skills {
             match bundle.kind {
-                BundleKind::ContributorSkill => continue,
                 BundleKind::GenericSkill if !options.include_generic => {
                     report.diagnostics.push(
                         Diagnostic::warning(
@@ -481,7 +514,7 @@ fn destination_diagnostics(
         DestOrigin::SymlinkedAncestor { ancestor } => vec![
             Diagnostic::error(
                 DiagnosticCode::ForeignSymlinkConflict,
-                "Destination has a symlinked ancestor component",
+                "Destination has an unsafe ancestor component",
             )
             .with_path(ancestor),
         ],
@@ -519,9 +552,11 @@ fn destination_diagnostics(
         {
             Vec::new()
         }
-        DestOrigin::LedgerApmDir { .. }
-        | DestOrigin::UnmanagedDir { .. }
-        | DestOrigin::UnmanagedFile { .. } => {
+        DestOrigin::UnmanagedFile { .. } => vec![Diagnostic::error(
+            DiagnosticCode::UnmanagedDirConflict,
+            "Existing file conflicts with the selected backend",
+        )],
+        DestOrigin::LedgerApmDir { .. } | DestOrigin::UnmanagedDir { .. } => {
             if options.force {
                 vec![Diagnostic::warning(
                     DiagnosticCode::UnmanagedDirConflict,
@@ -533,7 +568,7 @@ fn destination_diagnostics(
                         DiagnosticCode::UnmanagedDirConflict,
                         "Existing destination conflicts with the selected backend",
                     )
-                    .with_hint("Use --force to allow replacement of existing files or directories"),
+                    .with_hint("Use --force to allow replacement of existing directories"),
                 ]
             }
         }
@@ -774,25 +809,75 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn classifies_broken_links_by_lexical_target() -> Result<(), Box<dyn std::error::Error>> {
+    fn classifies_broken_links_only_with_unambiguous_ancestry()
+    -> Result<(), Box<dyn std::error::Error>> {
         let tmp = TempDir::new()?;
         let paths = paths(tmp.path());
         fs::create_dir(&paths.home)?;
         for (name, target, owned) in [
-            ("brew-link", "../brew/opt/removed/../removed", true),
-            ("foreign-link", "../brew/opt/../../outside", false),
+            ("brew-link", paths.brew_opt_dir().join("removed"), true),
+            (
+                "parent-link",
+                paths.brew_opt_dir().join("removed/../removed"),
+                false,
+            ),
+            ("foreign-link", tmp.path().join("outside"), false),
         ] {
             let dest = paths.home.join(name);
-            symlink(target, &dest)?;
+            symlink(&target, &dest)?;
             assert_eq!(
                 classify_destination(&paths, &dest, None)?,
                 DestOrigin::BrokenSymlink {
-                    link_target: PathBuf::from(target),
+                    link_target: target,
                     is_homebrew_owned: owned,
                     identity: capture_file_identity(&dest)?,
                 }
             );
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn classifies_links_using_resolved_identity_after_an_intermediate_alias()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let paths = paths(tmp.path());
+        let opt = paths.brew_opt_dir();
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&paths.home)?;
+        fs::create_dir_all(outside.join("nested"))?;
+        fs::create_dir(outside.join("skill"))?;
+        fs::create_dir_all(opt.join("skill"))?;
+        symlink(outside.join("nested"), opt.join("alias"))?;
+
+        let dest = paths.home.join("skill");
+        let target = opt.join("alias/../skill");
+        symlink(&target, &dest)?;
+        let ledger = ledger(&paths, &dest, BackendKind::Symlink, Some(target));
+        assert!(matches!(
+            classify_destination(&paths, &dest, Some(&ledger))?,
+            DestOrigin::ForeignSymlink { .. }
+        ));
+
+        fs::remove_dir(outside.join("skill"))?;
+        assert!(matches!(
+            classify_destination(&paths, &dest, Some(&ledger))?,
+            DestOrigin::BrokenSymlink {
+                is_homebrew_owned: false,
+                ..
+            }
+        ));
+
+        fs::remove_file(&dest)?;
+        symlink(opt.join("alias/missing"), &dest)?;
+        assert!(matches!(
+            classify_destination(&paths, &dest, None)?,
+            DestOrigin::BrokenSymlink {
+                is_homebrew_owned: false,
+                ..
+            }
+        ));
         Ok(())
     }
 
@@ -811,9 +896,12 @@ mod tests {
             classify_destination(&paths, &paths.home.join("skills/skill"), None)?,
             DestOrigin::Missing
         );
+        let traversal = paths.home.join("real/../skills/skill");
         assert_eq!(
-            classify_destination(&paths, &paths.home.join("real/../skills/skill"), None)?,
-            DestOrigin::Missing
+            classify_destination(&paths, &traversal, None)?,
+            DestOrigin::SymlinkedAncestor {
+                ancestor: traversal.clone(),
+            }
         );
         let ancestor = paths.home.join("skills");
         symlink(actual.join("missing"), &ancestor)?;
@@ -824,12 +912,74 @@ mod tests {
             }
         );
         assert_eq!(
-            classify_destination(&paths, &ancestor.join("../real/skill"), None)?,
-            DestOrigin::SymlinkedAncestor { ancestor }
-        );
-        assert_eq!(
             classify_destination(&paths, &alias.join("elsewhere/skill"), None)?,
             DestOrigin::SymlinkedAncestor { ancestor: alias }
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opencode_override_checks_ancestors_and_rejects_parent_after_missing_directory()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let root = tmp.path().canonicalize()?;
+        let mut paths = paths(&root);
+        let outside = root.join("outside");
+        fs::create_dir(&outside)?;
+        symlink(&outside, &paths.home)?;
+        let override_dir = paths.home.join("opencode/skills");
+        paths.opencode_skills_dir_override = Some(override_dir.clone());
+        assert_eq!(
+            classify_destination(&paths, &override_dir.join("skill"), None)?,
+            DestOrigin::SymlinkedAncestor {
+                ancestor: paths.home.clone()
+            }
+        );
+
+        fs::create_dir(&paths.xdg_config_home)?;
+        let aliased_entry = paths.xdg_config_home.join("opencode");
+        symlink(&outside, &aliased_entry)?;
+        paths.opencode_skills_dir_override = Some(aliased_entry.clone());
+        assert_eq!(
+            classify_destination(&paths, &aliased_entry.join("skill"), None)?,
+            DestOrigin::SymlinkedAncestor {
+                ancestor: aliased_entry
+            }
+        );
+
+        let traversal = paths.xdg_config_home.join("missing/../skills");
+        paths.opencode_skills_dir_override = Some(traversal.clone());
+        assert_eq!(
+            classify_destination(&paths, &outside.join("skill"), None)?,
+            DestOrigin::SymlinkedAncestor {
+                ancestor: traversal.clone()
+            }
+        );
+        let discovery = discovery([formula("formula", &[("skill", BundleKind::Skill, None)])]);
+        let targets = targets(
+            &traversal,
+            &[(HarnessId::Opencode, RoutingBackend::Symlink)],
+        );
+        let report = run_preflight(
+            &paths,
+            &discovery,
+            &targets,
+            None,
+            &PreflightOptions::default(),
+        )?;
+        assert!(report.blocked);
+        assert_eq!(
+            report.diagnostics[0].code,
+            DiagnosticCode::ForeignSymlinkConflict
+        );
+        assert!(!paths.xdg_config_home.join("missing").exists());
+
+        let safe_override = paths.xdg_config_home.join("missing/skills");
+        paths.opencode_skills_dir_override = Some(safe_override.clone());
+        assert_eq!(
+            classify_destination(&paths, &safe_override.join("skill"), None)?,
+            DestOrigin::Missing
         );
         Ok(())
     }
@@ -847,8 +997,10 @@ mod tests {
             return Ok(()); // The temp directory is outside the system aliases.
         };
         assert!(fs::symlink_metadata(&alias)?.is_symlink());
-        let paths = paths(&alias.join(root));
-        let dest = paths.home.join("skills/skill");
+        let mut paths = paths(&alias.join(root));
+        let override_dir = paths.home.join("skills");
+        let dest = override_dir.join("skill");
+        paths.opencode_skills_dir_override = Some(override_dir);
         fs::create_dir_all(&dest)?;
         assert!(matches!(
             classify_destination(&paths, &dest, None)?,
@@ -858,8 +1010,10 @@ mod tests {
     }
 
     #[test]
-    fn generic_gating_excludes_contributor_skills() -> Result<(), AppError> {
-        let paths = paths(Path::new("/test"));
+    fn generic_gating_preserves_requested_contributor_skills()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let paths = paths(tmp.path());
         let discovery = discovery([formula(
             "provider",
             &[
@@ -869,7 +1023,8 @@ mod tests {
             ],
         )]);
         let mut options = PreflightOptions::default();
-        let targets = ResolvedTargets::default();
+        let destination = paths.home.join(".kimi/skills");
+        let targets = targets(&destination, &[(HarnessId::Kimi, RoutingBackend::Symlink)]);
         let report = run_preflight(&paths, &discovery, &targets, None, &options)?;
         assert_eq!(
             report
@@ -877,8 +1032,14 @@ mod tests {
                 .keys()
                 .map(String::as_str)
                 .collect::<Vec<_>>(),
-            ["regular"]
+            ["contribute", "regular"]
         );
+        assert!(report.dest_checks.iter().any(|check| {
+            check.skill_name == "contribute"
+                && check.target == HarnessId::Kimi
+                && check.destination_path == destination.join("contribute")
+                && !check.blocking
+        }));
         assert_eq!(report.diagnostics.len(), 1);
         let diagnostic = &report.diagnostics[0];
         assert_eq!(diagnostic.code, DiagnosticCode::GenericBundleSkipped);
@@ -900,7 +1061,7 @@ mod tests {
                 .keys()
                 .map(String::as_str)
                 .collect::<Vec<_>>(),
-            ["regular", "setup"]
+            ["contribute", "regular", "setup"]
         );
         assert!(report.diagnostics.is_empty());
         Ok(())
@@ -1083,6 +1244,43 @@ mod tests {
         assert!(report.dest_checks.iter().all(|check| !check.blocking));
         assert!(report.diagnostics.is_empty());
         assert!(dest.is_dir());
+        Ok(())
+    }
+
+    #[test]
+    fn force_never_allows_replacing_an_unmanaged_file() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let paths = paths(tmp.path());
+        let skills = paths.home.join("skills");
+        fs::create_dir_all(&skills)?;
+        let dest = skills.join("skill");
+        fs::write(&dest, b"user data")?;
+        let discovery = discovery([formula("formula", &[("skill", BundleKind::Skill, None)])]);
+        let targets = targets(
+            &skills,
+            &[
+                (HarnessId::Claude, RoutingBackend::Apm),
+                (HarnessId::Codex, RoutingBackend::Symlink),
+            ],
+        );
+        for force in [false, true] {
+            let options = PreflightOptions {
+                force,
+                ..PreflightOptions::default()
+            };
+            let report = run_preflight(&paths, &discovery, &targets, None, &options)?;
+            assert!(report.blocked);
+            assert_eq!(report.dest_checks.len(), 2);
+            assert!(report.dest_checks.iter().all(|check| check.blocking));
+            assert_eq!(report.diagnostics.len(), 1);
+            assert_eq!(
+                report.diagnostics[0].code,
+                DiagnosticCode::UnmanagedDirConflict
+            );
+            assert_eq!(report.diagnostics[0].severity, Severity::Error);
+            assert_eq!(report.diagnostics[0].path.as_deref(), Some(dest.as_path()));
+            assert_eq!(fs::read(&dest)?, b"user data");
+        }
         Ok(())
     }
 
