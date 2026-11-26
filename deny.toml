@@ -1,0 +1,50 @@
+# cargo-deny supply-chain policy for aitools-skills
+# Pure-Rust, zero-C, zero-network offline Homebrew registrar.
+
+[graph]
+all-features = false
+no-default-features = false
+
+[advisories]
+ignore = []
+
+[licenses]
+unused-allowed-license = "allow"
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+deny = [
+    { crate = "tokio", reason = "aitools-skills is 100% synchronous; no async runtime" },
+    { crate = "reqwest", reason = "offline-only binary; no HTTP client dependencies" },
+    { crate = "ureq", reason = "offline-only binary; no HTTP client dependencies" },
+    { crate = "hyper", reason = "offline-only binary; no HTTP dependencies" },
+    { crate = "openssl", reason = "pure-Rust zero-C policy" },
+    { crate = "openssl-sys", reason = "pure-Rust zero-C policy" },
+    { crate = "curl-sys", reason = "pure-Rust zero-C policy" },
+    { crate = "git2", reason = "pure-Rust zero-C policy" },
+    { crate = "libgit2-sys", reason = "pure-Rust zero-C policy" },
+    { crate = "ratatui", reason = "non-interactive CLI; no TUI dependencies" },
+    { crate = "crossterm", reason = "non-interactive CLI; no TUI dependencies" },
+    { crate = "dialoguer", reason = "non-interactive CLI; no prompt dependencies" },
+    { crate = "inquire", reason = "non-interactive CLI; no prompt dependencies" },
+    { crate = "cliclack", reason = "non-interactive CLI; no prompt dependencies" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

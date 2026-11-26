@@ -1,0 +1,192 @@
+pub mod apm;
+pub mod planner;
+pub mod symlink;
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{AppError, Diagnostic};
+use crate::ledger::{BackendKind, Ledger};
+use crate::paths::AppPaths;
+use crate::preflight::FileIdentity;
+use crate::targets::{BackendChoice, HarnessId, Scope};
+
+pub use self::apm::{ApmAuditResult, ApmBackend, ApmProbeInfo};
+pub use self::planner::{HybridPlanner, PlanInput};
+pub use self::symlink::SymlinkBackend;
+
+/// Strictly ordered execution phases guaranteeing APM teardown occurs BEFORE symlink creation.
+///
+/// Ordering invariants:
+/// 1. `CleanupHomebrewSymlinks`: remove verified Homebrew-owned symlinks prior to `apm` (`#9` S4).
+/// 2. `PruneApm`: run `apm uninstall` for uninstalled/migrated/transitioning-away formulae FIRST (`#9` S5, `#25` #6b-c).
+/// 3. `ReconcileApmTargets`: update `apm.yml` `targets:` (excluding targets moving to symlink backend)
+///    and run target-narrowing teardown BEFORE creating symlinks (`#25` #6b).
+/// 4. `InstallApm`: single-call `apm install` for desired APM packages (skipped when 0 APM formulae
+///    or 0 APM targets remain, `#25` #6c).
+/// 5. `PruneSymlinks`: remove stale or dangling tap-owned symlinks.
+/// 6. `ApplySymlinks`: create/update `opt_pkgshare` symlinks AFTER APM teardown so prior APM-copied
+///    directories never trigger `unmanaged-dir-conflict`.
+/// 7. `PersistLedger`: atomically commit the updated ownership ledger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ActionPhase {
+    CleanupHomebrewSymlinks,
+    PruneApm,
+    ReconcileApmTargets,
+    InstallApm,
+    PruneSymlinks,
+    ApplySymlinks,
+    PersistLedger,
+}
+
+/// Atomic reconciliation step produced by `HybridPlanner` and executed by a `SkillBackend`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "kebab-case")]
+pub enum SyncAction {
+    /// Remove a verified Homebrew-owned legacy symlink before invoking `apm`.
+    RemoveHomebrewSymlink {
+        phase: ActionPhase,
+        path: PathBuf,
+        expected_identity: Option<FileIdentity>,
+    },
+    /// Uninstall a stale, uninstalled, migrated, or `apm -> symlink` transitioned package via `apm`.
+    PruneApmPackage {
+        phase: ActionPhase,
+        formula: String,
+        source_path: PathBuf,
+        scope: Scope,
+        reason: String,
+    },
+    /// Losslessly update `apm.yml` `targets:` and optionally run bare `apm install` to tear down narrowed targets.
+    ReconcileApmManifest {
+        phase: ActionPhase,
+        manifest_path: PathBuf,
+        previous_targets: Vec<String>,
+        desired_targets: Vec<String>,
+        scope: Scope,
+        /// True when bare `apm install` must clear narrowed/transitioned APM dirs before symlink creation.
+        trigger_target_narrowing_install: bool,
+    },
+    /// Install/refresh desired APM packages in a single `apm install` call (never passing `--legacy-skill-paths` or bare `all`).
+    InstallApmPackages {
+        phase: ActionPhase,
+        formulae: Vec<String>,
+        package_paths: Vec<PathBuf>,
+        targets: Vec<String>,
+        scope: Scope,
+        /// True ONLY on first-run creation when `apm.yml` does not yet exist.
+        initial_manifest_creation: bool,
+    },
+    /// Remove a stale or dangling tap-managed symlink.
+    PruneSymlink {
+        phase: ActionPhase,
+        formula: String,
+        skill: String,
+        target: HarnessId,
+        path: PathBuf,
+        expected_identity: Option<FileIdentity>,
+    },
+    /// Create or update a native `opt_pkgshare` symlink (NEVER pointing to `Cellar/`).
+    CreateOrUpdateSymlink {
+        phase: ActionPhase,
+        formula: String,
+        skill: String,
+        target: HarnessId,
+        source_dir: PathBuf,
+        destination_path: PathBuf,
+        overwrite_unmanaged_dir: bool,
+    },
+}
+
+impl SyncAction {
+    /// Return the ordered execution phase of this action.
+    #[must_use]
+    pub const fn phase(&self) -> ActionPhase {
+        match self {
+            Self::RemoveHomebrewSymlink { phase, .. }
+            | Self::PruneApmPackage { phase, .. }
+            | Self::ReconcileApmManifest { phase, .. }
+            | Self::InstallApmPackages { phase, .. }
+            | Self::PruneSymlink { phase, .. }
+            | Self::CreateOrUpdateSymlink { phase, .. } => *phase,
+        }
+    }
+}
+
+/// Summary counters for planned or applied operations.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanSummary {
+    pub planned_homebrew_symlink_cleanups: usize,
+    pub planned_apm_prunes: usize,
+    pub planned_apm_installs: usize,
+    pub planned_symlink_prunes: usize,
+    pub planned_symlink_updates: usize,
+    pub unchanged: usize,
+    pub warnings: usize,
+    pub errors: usize,
+}
+
+/// Write-free deterministic execution plan generated by `HybridPlanner`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionPlan {
+    pub scope: Scope,
+    pub backend: BackendChoice,
+    pub brew_prefix: PathBuf,
+    /// Ordered actions sorted by `ActionPhase` (APM teardown strictly precedes symlink creation).
+    pub actions: Vec<SyncAction>,
+    /// Next ownership ledger state to persist on non-dry-run apply.
+    pub next_ledger: Option<Ledger>,
+    pub summary: PlanSummary,
+    pub diagnostics: Vec<Diagnostic>,
+    /// True when 0 tap formulae or 0 APM targets remain (prune stale APM entries only, skip `apm install`).
+    pub zero_apm_workload: bool,
+}
+
+/// Outcome status of a single `SyncAction`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ActionStatus {
+    Applied,
+    Planned,
+    Skipped,
+    Failed,
+}
+
+/// Per-action execution result included in `ApplyReport`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionResult {
+    pub action: SyncAction,
+    pub status: ActionStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Combined outcome report from executing an `ExecutionPlan`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApplyReport {
+    pub dry_run: bool,
+    pub results: Vec<ActionResult>,
+    pub summary: PlanSummary,
+    pub diagnostics: Vec<Diagnostic>,
+    pub ledger_updated: bool,
+}
+
+/// Common trait implemented by `ApmBackend` and `SymlinkBackend`.
+pub trait SkillBackend {
+    /// Identify which backend executes these actions.
+    fn kind(&self) -> BackendKind;
+
+    /// Apply actions belonging to this backend within `phase`.
+    ///
+    /// Implementations MUST perform zero filesystem mutations and zero `apm` subprocess
+    /// invocations when `dry_run` is `true`.
+    fn apply_phase(
+        &self,
+        paths: &AppPaths,
+        phase: ActionPhase,
+        actions: &[SyncAction],
+        dry_run: bool,
+    ) -> Result<Vec<ActionResult>, AppError>;
+}
