@@ -23,7 +23,6 @@ tempfile = "3"
 thiserror = "2"
 toml = "0.8"
 walkdir = "2"
-yaml-edit = { version = "0.3", default-features = false }
 yaml_serde = "0.10"
 
 [dev-dependencies]
