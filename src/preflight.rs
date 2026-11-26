@@ -1,17 +1,17 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::fs;
 use std::io::ErrorKind;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, absolute};
 
 use serde::{Deserialize, Serialize};
 
-use crate::discovery::DiscoveryResult;
-use crate::error::{AppError, Diagnostic};
-use crate::ledger::Ledger;
+use crate::discovery::{BundleKind, DiscoveryResult, SkillBundle};
+use crate::error::{AppError, Diagnostic, DiagnosticCode, Severity};
+use crate::ledger::{BackendKind, Ledger};
 use crate::paths::AppPaths;
-use crate::targets::{HarnessId, ResolvedTargets};
+use crate::targets::{HarnessId, ResolvedTargets, RoutingBackend, RoutingDecision};
 
 /// POSIX `(dev, ino)` identity captured before unlinking/replacing entries to prevent TOCTOU swaps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -143,31 +143,1001 @@ pub struct PreflightReport {
 
 /// Classify a single destination path against Homebrew ownership rules and the ledger.
 pub fn classify_destination(
-    _paths: &AppPaths,
-    _dest_path: &Path,
-    _ledger: Option<&Ledger>,
+    paths: &AppPaths,
+    dest_path: &Path,
+    ledger: Option<&Ledger>,
 ) -> Result<DestOrigin, AppError> {
-    Err(AppError::NotImplemented("preflight::classify_destination"))
+    let absolute_dest: PathBuf = absolute(dest_path)
+        .map_err(|err| AppError::io(dest_path, err))?
+        .components()
+        .collect();
+    if matches!(
+        absolute_dest.components().next_back(),
+        Some(Component::ParentDir)
+    ) {
+        return Err(AppError::PathResolution(format!(
+            "destination ends in a parent-directory component: {}",
+            dest_path.display()
+        )));
+    }
+    let trusted_roots = [&paths.home, &paths.project_dir, &paths.xdg_config_home]
+        .into_iter()
+        .filter(|root| !root.as_os_str().is_empty())
+        .map(|root| absolute(root).map_err(|err| AppError::io(root, err)))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut ancestors = Vec::new();
+    for ancestor in absolute_dest.ancestors().skip(1) {
+        if ancestor.parent().is_none() || trusted_roots.iter().any(|root| root == ancestor) {
+            break;
+        }
+        ancestors.push(ancestor);
+    }
+    // Inspect from the trusted root outward before touching a descendant of any symlink.
+    let mut depth = 0;
+    for ancestor in ancestors.into_iter().rev() {
+        if ancestor.file_name().is_none() {
+            if depth == 0 {
+                return Err(AppError::PathResolution(format!(
+                    "destination leaves its trusted root: {}",
+                    dest_path.display()
+                )));
+            }
+            depth -= 1;
+        } else {
+            depth += 1;
+        }
+        match fs::symlink_metadata(ancestor) {
+            Ok(meta) if meta.is_symlink() => {
+                return Ok(DestOrigin::SymlinkedAncestor {
+                    ancestor: ancestor.to_path_buf(),
+                });
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(DestOrigin::Missing),
+            Err(err) => return Err(AppError::io(ancestor, err)),
+        }
+    }
+    let meta = match fs::symlink_metadata(&absolute_dest) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(DestOrigin::Missing),
+        Err(err) => return Err(AppError::io(dest_path, err)),
+    };
+    let identity = Some(identity_from_metadata(&meta));
+    if meta.is_symlink() {
+        let link_target =
+            fs::read_link(&absolute_dest).map_err(|err| AppError::io(dest_path, err))?;
+        let resolved_target = normalize_lexically(&absolute_dest.with_file_name(&link_target));
+        let is_in_brew = is_homebrew_target(paths, &resolved_target)?;
+        let owner = deployment_owner(ledger, dest_path, BackendKind::Symlink, |recorded| {
+            // A stale path-only record cannot establish ownership of a foreign replacement.
+            recorded.map_or(is_in_brew, |recorded| recorded == link_target)
+        });
+        let broken = fs::metadata(&absolute_dest).is_err();
+        if capture_file_identity(&absolute_dest)? != identity {
+            return Err(AppError::io(
+                dest_path,
+                std::io::Error::other("symlink changed during preflight"),
+            ));
+        }
+        if broken {
+            return Ok(DestOrigin::BrokenSymlink {
+                link_target,
+                is_homebrew_owned: is_in_brew || owner.is_some(),
+                identity,
+            });
+        }
+        if let Some(formula) = owner {
+            return Ok(DestOrigin::LedgerSymlink {
+                formula: formula.to_owned(),
+                link_target,
+                identity,
+            });
+        }
+        return Ok(if is_in_brew {
+            DestOrigin::HomebrewSymlink {
+                link_target,
+                identity,
+            }
+        } else {
+            DestOrigin::ForeignSymlink {
+                link_target,
+                identity,
+            }
+        });
+    }
+    if meta.is_dir() {
+        if let Some(formula) = deployment_owner(ledger, dest_path, BackendKind::Apm, |_| true) {
+            return Ok(DestOrigin::LedgerApmDir {
+                formula: formula.to_owned(),
+            });
+        }
+        return Ok(DestOrigin::UnmanagedDir { identity });
+    }
+    Ok(DestOrigin::UnmanagedFile { identity })
+}
+
+fn is_homebrew_target(paths: &AppPaths, resolved_target: &Path) -> Result<bool, AppError> {
+    for brew_root in [paths.brew_opt_dir(), paths.brew_cellar_dir()] {
+        let brew_root = absolute(&brew_root).map_err(|err| AppError::io(brew_root, err))?;
+        if resolved_target.starts_with(normalize_lexically(&brew_root))
+            || brew_root
+                .canonicalize()
+                .is_ok_and(|canonical| resolved_target.starts_with(canonical))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn normalize_lexically(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            _ => normalized.push(component),
+        }
+    }
+    normalized
+}
+
+fn deployment_owner<'a>(
+    ledger: Option<&'a Ledger>,
+    path: &Path,
+    backend: BackendKind,
+    matches_link: impl Fn(Option<&Path>) -> bool,
+) -> Option<&'a str> {
+    ledger?.entries.values().find_map(|entry| {
+        entry
+            .skills
+            .values()
+            .flat_map(|skill| &skill.deployments)
+            .any(|deployment| {
+                deployment.path == path
+                    && deployment.backend == backend
+                    && matches_link(deployment.link_target.as_deref())
+            })
+            .then_some(entry.formula.as_str())
+    })
 }
 
 /// Run fail-closed skill collision detection, generic skill gating, and destination checks.
 pub fn run_preflight(
-    _paths: &AppPaths,
-    _discovery: &DiscoveryResult,
-    _targets: &ResolvedTargets,
-    _ledger: Option<&Ledger>,
-    _options: &PreflightOptions,
+    paths: &AppPaths,
+    discovery: &DiscoveryResult,
+    targets: &ResolvedTargets,
+    ledger: Option<&Ledger>,
+    options: &PreflightOptions,
 ) -> Result<PreflightReport, AppError> {
-    Err(AppError::NotImplemented("preflight::run_preflight"))
+    let mut report = PreflightReport::default();
+    select_skills(discovery, options, &mut report)?;
+
+    let mut origins = BTreeMap::new();
+    let mut reported = BTreeSet::new();
+    let mut cleanup = BTreeMap::new();
+    for (skill, formula) in &report.selected_skills {
+        for decision in targets
+            .decisions
+            .values()
+            .filter(|d| d.backend != RoutingBackend::Skipped)
+        {
+            let dest_path = decision.destination_dir.join(skill);
+            let origin = match origins.entry((dest_path.clone(), skill)) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    entry.insert(classify_destination(paths, &dest_path, ledger)?)
+                }
+            };
+            let mut blocking = false;
+            for mut diagnostic in destination_diagnostics(origin, decision, options) {
+                blocking |= diagnostic.severity == Severity::Error;
+                if reported.insert((dest_path.clone(), diagnostic.code, diagnostic.severity)) {
+                    diagnostic.path.get_or_insert_with(|| dest_path.clone());
+                    report.diagnostics.push(
+                        diagnostic
+                            .with_formula(formula)
+                            .with_skill(skill)
+                            .with_target(decision.harness.as_str()),
+                    );
+                }
+            }
+            let mut requires_homebrew_symlink_cleanup = false;
+            if decision.backend == RoutingBackend::Apm {
+                match origin {
+                    DestOrigin::HomebrewSymlink { identity, .. }
+                    | DestOrigin::LedgerSymlink { identity, .. }
+                    | DestOrigin::BrokenSymlink {
+                        is_homebrew_owned: true,
+                        identity,
+                        ..
+                    } => {
+                        requires_homebrew_symlink_cleanup = true;
+                        cleanup.insert(dest_path.clone(), *identity);
+                    }
+                    _ => {}
+                }
+            }
+            report.blocked |= blocking;
+            report.dest_checks.push(DestCheck {
+                formula: formula.clone(),
+                skill_name: skill.clone(),
+                target: decision.harness,
+                destination_path: dest_path,
+                origin: origin.clone(),
+                requires_homebrew_symlink_cleanup,
+                blocking,
+            });
+        }
+    }
+    report.homebrew_symlinks_to_remove = cleanup.into_iter().collect();
+    report.diagnostics.sort();
+    report.diagnostics.dedup();
+    Ok(report)
+}
+
+fn select_skills(
+    discovery: &DiscoveryResult,
+    options: &PreflightOptions,
+    report: &mut PreflightReport,
+) -> Result<(), AppError> {
+    let mut skill_providers: BTreeMap<&str, Vec<&SkillBundle>> = BTreeMap::new();
+    for formula in discovery.formulae.values() {
+        for bundle in &formula.skills {
+            match bundle.kind {
+                BundleKind::ContributorSkill => continue,
+                BundleKind::GenericSkill if !options.include_generic => {
+                    report.diagnostics.push(
+                        Diagnostic::warning(
+                            DiagnosticCode::GenericBundleSkipped,
+                            "Generic skill skipped",
+                        )
+                        .with_formula(&bundle.formula)
+                        .with_skill(&bundle.name)
+                        .with_hint("Use --include-generic to select generic skills"),
+                    );
+                    continue;
+                }
+                _ => {}
+            }
+            if bundle.name.as_bytes().contains(&0)
+                || Path::new(&bundle.name).file_name() != Some(std::ffi::OsStr::new(&bundle.name))
+            {
+                return Err(AppError::Discovery(format!(
+                    "invalid skill name: {:?}",
+                    bundle.name
+                )));
+            }
+            skill_providers
+                .entry(&bundle.name)
+                .or_default()
+                .push(bundle);
+        }
+    }
+    for (skill, mut bundles) in skill_providers {
+        bundles.sort_by(|a, b| a.formula.cmp(&b.formula));
+        if let [bundle] = bundles.as_slice() {
+            report
+                .selected_skills
+                .insert(skill.to_owned(), bundle.formula.clone());
+            continue;
+        }
+        let providers: Vec<_> = bundles
+            .iter()
+            .map(|bundle| bundle.formula.clone())
+            .collect();
+        let preferred = options
+            .prefer_formulae
+            .iter()
+            .find(|formula| providers.contains(formula));
+        let identical = preferred.is_none()
+            && options.dedupe_identical
+            && bundles
+                .first()
+                .and_then(|bundle| bundle.tree_sha256.as_ref())
+                .is_some_and(|hash| {
+                    bundles
+                        .iter()
+                        .all(|bundle| bundle.tree_sha256.as_ref() == Some(hash))
+                });
+        let chosen = preferred.or_else(|| providers.first().filter(|_| identical));
+        if let Some(formula) = chosen {
+            report
+                .selected_skills
+                .insert(skill.to_owned(), formula.clone());
+        } else {
+            report.blocked = true;
+            report.diagnostics.push(
+                Diagnostic::error(
+                    DiagnosticCode::SkillCollision,
+                    "Multiple formulae provide this skill",
+                )
+                .with_skill(skill)
+                .with_hint(format!(
+                    "Use --formula or --prefer to select from {}",
+                    providers.join(", ")
+                )),
+            );
+        }
+        report.collisions.push(CollisionRecord {
+            skill_name: skill.to_owned(),
+            chosen_formula: chosen.cloned(),
+            resolved: chosen.is_some(),
+            deduped_identical: identical,
+            providers,
+        });
+    }
+    Ok(())
+}
+
+fn destination_diagnostics(
+    origin: &DestOrigin,
+    decision: &RoutingDecision,
+    options: &PreflightOptions,
+) -> Vec<Diagnostic> {
+    match origin {
+        DestOrigin::SymlinkedAncestor { ancestor } => vec![
+            Diagnostic::error(
+                DiagnosticCode::ForeignSymlinkConflict,
+                "Destination has a symlinked ancestor component",
+            )
+            .with_path(ancestor),
+        ],
+        DestOrigin::ForeignSymlink { .. } => vec![Diagnostic::error(
+            DiagnosticCode::ForeignSymlinkConflict,
+            "Destination is a foreign symlink",
+        )],
+        DestOrigin::BrokenSymlink {
+            is_homebrew_owned: true,
+            ..
+        } => vec![Diagnostic::warning(
+            DiagnosticCode::BrokenSymlink,
+            "Destination has a broken managed symlink",
+        )],
+        DestOrigin::BrokenSymlink {
+            is_homebrew_owned: false,
+            ..
+        } => vec![
+            Diagnostic::error(
+                DiagnosticCode::ForeignSymlinkConflict,
+                "Destination is a foreign symlink",
+            ),
+            Diagnostic::error(
+                DiagnosticCode::BrokenSymlink,
+                "Foreign symlink target is unavailable",
+            ),
+        ],
+        DestOrigin::LedgerApmDir { .. }
+            if decision.backend == RoutingBackend::Apm
+                || (decision.backend == RoutingBackend::Symlink
+                    && (options.force
+                        || options
+                            .transitioning_apm_targets
+                            .contains(&decision.harness))) =>
+        {
+            Vec::new()
+        }
+        DestOrigin::LedgerApmDir { .. }
+        | DestOrigin::UnmanagedDir { .. }
+        | DestOrigin::UnmanagedFile { .. } => {
+            if options.force {
+                vec![Diagnostic::warning(
+                    DiagnosticCode::UnmanagedDirConflict,
+                    "--force allows replacement of the existing destination",
+                )]
+            } else {
+                vec![
+                    Diagnostic::error(
+                        DiagnosticCode::UnmanagedDirConflict,
+                        "Existing destination conflicts with the selected backend",
+                    )
+                    .with_hint("Use --force to allow replacement of existing files or directories"),
+                ]
+            }
+        }
+        DestOrigin::Missing
+        | DestOrigin::HomebrewSymlink { .. }
+        | DestOrigin::LedgerSymlink { .. } => Vec::new(),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
 
     use tempfile::TempDir;
 
     use super::*;
+    use crate::discovery::{DiscoveredFormula, PackageFormat};
+    use crate::ledger::{LedgerEntry, LedgerSourceKind, SkillDeployment, SkillLedgerRecord};
+    use crate::paths::BrewPrefixSource;
+    use crate::targets::Scope;
+
+    fn paths(root: &Path) -> AppPaths {
+        AppPaths {
+            home: root.join("home"),
+            xdg_config_home: root.join("config"),
+            xdg_state_home: root.join("state"),
+            xdg_cache_home: root.join("cache"),
+            xdg_data_home: root.join("data"),
+            custom_xdg_config_home: true,
+            opencode_skills_dir_override: None,
+            brew_prefix: root.join("brew"),
+            brew_prefix_source: BrewPrefixSource::CliFlag,
+            project_dir: root.join("project"),
+        }
+    }
+
+    fn ledger(
+        paths: &AppPaths,
+        path: &Path,
+        backend: BackendKind,
+        link_target: Option<PathBuf>,
+    ) -> Ledger {
+        let mut ledger = Ledger::new(Scope::User, None, paths.brew_prefix.clone());
+        let entry = LedgerEntry {
+            formula: "formula".to_owned(),
+            version: "1".to_owned(),
+            backend,
+            source_kind: LedgerSourceKind::PkgshareSkills,
+            source_path: paths.brew_opt_dir().join("formula"),
+            source_sha256: String::new(),
+            skills: BTreeMap::from([(
+                "skill".to_owned(),
+                SkillLedgerRecord {
+                    sha256: String::new(),
+                    deployments: vec![SkillDeployment {
+                        target: HarnessId::Claude,
+                        backend,
+                        path: path.to_path_buf(),
+                        link_target,
+                    }],
+                },
+            )]),
+        };
+        ledger.entries.insert(entry.formula.clone(), entry);
+        ledger
+    }
+
+    fn formula(name: &str, skills: &[(&str, BundleKind, Option<&str>)]) -> DiscoveredFormula {
+        DiscoveredFormula {
+            name: name.to_owned(),
+            tap: String::new(),
+            version: "1".to_owned(),
+            opt_prefix: PathBuf::new(),
+            pkgshare: PathBuf::new(),
+            package_format: PackageFormat::PkgshareSkills,
+            apm_package_dir: None,
+            skills: skills
+                .iter()
+                .map(|(skill, kind, hash)| SkillBundle {
+                    formula: name.to_owned(),
+                    name: (*skill).to_owned(),
+                    kind: *kind,
+                    source_dir: PathBuf::new(),
+                    skill_md_path: PathBuf::new(),
+                    description: None,
+                    tree_sha256: hash.map(str::to_owned),
+                })
+                .collect(),
+            passive_assets: Vec::new(),
+        }
+    }
+
+    fn discovery(formulae: impl IntoIterator<Item = DiscoveredFormula>) -> DiscoveryResult {
+        DiscoveryResult {
+            formulae: formulae
+                .into_iter()
+                .map(|formula| (formula.name.clone(), formula))
+                .collect(),
+            ..DiscoveryResult::default()
+        }
+    }
+
+    fn targets(destination_dir: &Path, routes: &[(HarnessId, RoutingBackend)]) -> ResolvedTargets {
+        ResolvedTargets {
+            decisions: routes
+                .iter()
+                .map(|&(harness, backend)| {
+                    (
+                        harness,
+                        RoutingDecision {
+                            harness,
+                            backend,
+                            apm_target: harness.apm_target_name().map(str::to_owned),
+                            destination_dir: destination_dir.to_owned(),
+                            reason: String::new(),
+                        },
+                    )
+                })
+                .collect(),
+            ..ResolvedTargets::default()
+        }
+    }
+
+    #[test]
+    fn classifies_missing_and_real_entries_with_exact_apm_ownership()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let paths = paths(tmp.path());
+        let dest = paths.home.join("skills/skill");
+        assert_eq!(
+            classify_destination(&paths, &dest, None)?,
+            DestOrigin::Missing
+        );
+
+        fs::create_dir_all(&dest)?;
+        let ledger = ledger(&paths, &dest, BackendKind::Apm, None);
+        assert_eq!(
+            classify_destination(&paths, &dest, Some(&ledger))?,
+            DestOrigin::LedgerApmDir {
+                formula: "formula".to_owned()
+            }
+        );
+        assert!(matches!(
+            classify_destination(&paths, &dest, None)?,
+            DestOrigin::UnmanagedDir { identity: Some(_) }
+        ));
+        fs::remove_dir(&dest)?;
+        fs::write(&dest, b"user data")?;
+        assert!(matches!(
+            classify_destination(&paths, &dest, Some(&ledger))?,
+            DestOrigin::UnmanagedFile { identity: Some(_) }
+        ));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn classifies_brew_links_in_opt_cellar_and_canonical_root()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let paths = paths(tmp.path());
+        let skills = paths.home.join("skills");
+        let relative_opt = PathBuf::from("../../brew/opt/./formula/skill");
+        let target_opt = paths.brew_opt_dir().join("formula/skill");
+        let target_cellar = paths.brew_cellar_dir().join("formula/1/skill");
+        fs::create_dir_all(&skills)?;
+        fs::create_dir_all(&target_opt)?;
+        fs::create_dir_all(&target_cellar)?;
+        for (name, target) in [("opt", relative_opt), ("cellar", target_cellar)] {
+            let dest = skills.join(name);
+            symlink(&target, &dest)?;
+            assert_eq!(
+                classify_destination(&paths, &dest, None)?,
+                DestOrigin::HomebrewSymlink {
+                    link_target: target,
+                    identity: capture_file_identity(&dest)?,
+                }
+            );
+        }
+
+        let mut aliased_paths = paths;
+        aliased_paths.brew_prefix = tmp.path().join("brew-alias");
+        symlink(tmp.path().join("brew"), &aliased_paths.brew_prefix)?;
+        let dest = skills.join("canonical");
+        symlink(target_opt.canonicalize()?, &dest)?;
+        assert!(matches!(
+            classify_destination(&aliased_paths, &dest, None)?,
+            DestOrigin::HomebrewSymlink {
+                identity: Some(_),
+                ..
+            }
+        ));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn classifies_ledger_links_and_rejects_stale_foreign_replacements()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let paths = paths(tmp.path());
+        let dest = paths.home.join("skill");
+        let recorded = tmp.path().join("registered");
+        fs::create_dir(&paths.home)?;
+        fs::create_dir(&recorded)?;
+        let ledger = ledger(&paths, &dest, BackendKind::Symlink, Some(recorded.clone()));
+        symlink(&recorded, &dest)?;
+        assert_eq!(
+            classify_destination(&paths, &dest, Some(&ledger))?,
+            DestOrigin::LedgerSymlink {
+                formula: "formula".to_owned(),
+                link_target: recorded.clone(),
+                identity: capture_file_identity(&dest)?,
+            }
+        );
+        fs::remove_dir(&recorded)?;
+        assert!(matches!(
+            classify_destination(&paths, &dest, Some(&ledger))?,
+            DestOrigin::BrokenSymlink {
+                is_homebrew_owned: true,
+                ..
+            }
+        ));
+
+        fs::remove_file(&dest)?;
+        symlink(tmp.path(), &dest)?;
+        assert!(matches!(
+            classify_destination(&paths, &dest, Some(&ledger))?,
+            DestOrigin::ForeignSymlink {
+                identity: Some(_),
+                ..
+            }
+        ));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn classifies_broken_links_by_lexical_target() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let paths = paths(tmp.path());
+        fs::create_dir(&paths.home)?;
+        for (name, target, owned) in [
+            ("brew-link", "../brew/opt/removed/../removed", true),
+            ("foreign-link", "../brew/opt/../../outside", false),
+        ] {
+            let dest = paths.home.join(name);
+            symlink(target, &dest)?;
+            assert_eq!(
+                classify_destination(&paths, &dest, None)?,
+                DestOrigin::BrokenSymlink {
+                    link_target: PathBuf::from(target),
+                    is_homebrew_owned: owned,
+                    identity: capture_file_identity(&dest)?,
+                }
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ancestor_walk_trusts_root_aliases_and_stops_at_first_nested_link()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let root = tmp.path().canonicalize()?;
+        let actual = root.join("actual");
+        let alias = root.join("alias");
+        fs::create_dir_all(actual.join("home/real"))?;
+        symlink(&actual, &alias)?;
+        let paths = paths(&alias);
+        assert_eq!(
+            classify_destination(&paths, &paths.home.join("skills/skill"), None)?,
+            DestOrigin::Missing
+        );
+        assert_eq!(
+            classify_destination(&paths, &paths.home.join("real/../skills/skill"), None)?,
+            DestOrigin::Missing
+        );
+        let ancestor = paths.home.join("skills");
+        symlink(actual.join("missing"), &ancestor)?;
+        assert_eq!(
+            classify_destination(&paths, &ancestor.join("deeper/skill"), None)?,
+            DestOrigin::SymlinkedAncestor {
+                ancestor: ancestor.clone()
+            }
+        );
+        assert_eq!(
+            classify_destination(&paths, &ancestor.join("../real/skill"), None)?,
+            DestOrigin::SymlinkedAncestor { ancestor }
+        );
+        assert_eq!(
+            classify_destination(&paths, &alias.join("elsewhere/skill"), None)?,
+            DestOrigin::SymlinkedAncestor { ancestor: alias }
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ancestor_walk_accepts_macos_system_temp_aliases() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let canonical = tmp.path().canonicalize()?;
+        let (alias, root) = if let Ok(relative) = canonical.strip_prefix("/private/var") {
+            (PathBuf::from("/var"), relative.to_path_buf())
+        } else if let Ok(relative) = canonical.strip_prefix("/private/tmp") {
+            (PathBuf::from("/tmp"), relative.to_path_buf())
+        } else {
+            return Ok(()); // The temp directory is outside the system aliases.
+        };
+        assert!(fs::symlink_metadata(&alias)?.is_symlink());
+        let paths = paths(&alias.join(root));
+        let dest = paths.home.join("skills/skill");
+        fs::create_dir_all(&dest)?;
+        assert!(matches!(
+            classify_destination(&paths, &dest, None)?,
+            DestOrigin::UnmanagedDir { identity: Some(_) }
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn generic_gating_excludes_contributor_skills() -> Result<(), AppError> {
+        let paths = paths(Path::new("/test"));
+        let discovery = discovery([formula(
+            "provider",
+            &[
+                ("setup", BundleKind::GenericSkill, None),
+                ("contribute", BundleKind::ContributorSkill, None),
+                ("regular", BundleKind::Skill, None),
+            ],
+        )]);
+        let mut options = PreflightOptions::default();
+        let targets = ResolvedTargets::default();
+        let report = run_preflight(&paths, &discovery, &targets, None, &options)?;
+        assert_eq!(
+            report
+                .selected_skills
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["regular"]
+        );
+        assert_eq!(report.diagnostics.len(), 1);
+        let diagnostic = &report.diagnostics[0];
+        assert_eq!(diagnostic.code, DiagnosticCode::GenericBundleSkipped);
+        assert_eq!(diagnostic.severity, Severity::Warning);
+        assert_eq!(diagnostic.formula.as_deref(), Some("provider"));
+        assert_eq!(diagnostic.skill.as_deref(), Some("setup"));
+        assert!(
+            diagnostic
+                .hint
+                .as_deref()
+                .is_some_and(|hint| hint.contains("--include-generic"))
+        );
+
+        options.include_generic = true;
+        let report = run_preflight(&paths, &discovery, &targets, None, &options)?;
+        assert_eq!(
+            report
+                .selected_skills
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["regular", "setup"]
+        );
+        assert!(report.diagnostics.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn collision_requires_preference_or_complete_matching_hashes() -> Result<(), AppError> {
+        let paths = paths(Path::new("/test"));
+        let targets = ResolvedTargets::default();
+        for (hash, dedupes) in [
+            (Some("same"), true),
+            (Some("different"), false),
+            (None, false),
+        ] {
+            let discovery = discovery([
+                formula("beta", &[("skill", BundleKind::Skill, hash)]),
+                formula("alpha", &[("skill", BundleKind::Skill, Some("same"))]),
+            ]);
+            let mut options = PreflightOptions::default();
+            let report = run_preflight(&paths, &discovery, &targets, None, &options)?;
+            assert!(report.blocked);
+            assert!(report.selected_skills.is_empty());
+            assert_eq!(report.diagnostics[0].code, DiagnosticCode::SkillCollision);
+            assert_eq!(report.collisions[0].providers, ["alpha", "beta"]);
+            assert_eq!(report.collisions[0].chosen_formula, None);
+
+            options.dedupe_identical = true;
+            let report = run_preflight(&paths, &discovery, &targets, None, &options)?;
+            assert_eq!(report.blocked, !dedupes);
+            assert_eq!(report.collisions[0].resolved, dedupes);
+            assert_eq!(report.collisions[0].deduped_identical, dedupes);
+            assert_eq!(
+                report.collisions[0].chosen_formula.as_deref(),
+                dedupes.then_some("alpha")
+            );
+
+            options.prefer_formulae =
+                vec!["missing".to_owned(), "beta".to_owned(), "alpha".to_owned()];
+            let report = run_preflight(&paths, &discovery, &targets, None, &options)?;
+            assert!(!report.blocked);
+            assert!(report.collisions[0].resolved);
+            assert!(!report.collisions[0].deduped_identical);
+            assert_eq!(
+                report.selected_skills.get("skill").map(String::as_str),
+                Some("beta")
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_non_component_skill_names_before_joining_destinations() {
+        let paths = paths(Path::new("/test"));
+        for name in [
+            "",
+            "..",
+            "../escape",
+            "/absolute",
+            "nested/skill",
+            "skill/",
+            "bad\0name",
+        ] {
+            let discovery = discovery([formula("provider", &[(name, BundleKind::Skill, None)])]);
+            assert!(matches!(
+                run_preflight(
+                    &paths,
+                    &discovery,
+                    &ResolvedTargets::default(),
+                    None,
+                    &PreflightOptions::default()
+                ),
+                Err(AppError::Discovery(_))
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn force_cannot_override_foreign_links_or_symlinked_ancestors()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let paths = paths(tmp.path());
+        let skills = paths.home.join("skills");
+        let dest = skills.join("skill");
+        fs::create_dir_all(&skills)?;
+        let discovery = discovery([formula("formula", &[("skill", BundleKind::Skill, None)])]);
+        let targets = targets(
+            &skills,
+            &[
+                (HarnessId::Claude, RoutingBackend::Apm),
+                (HarnessId::Codex, RoutingBackend::Symlink),
+            ],
+        );
+        let options = PreflightOptions {
+            force: true,
+            ..PreflightOptions::default()
+        };
+        for (target, broken) in [
+            (tmp.path().to_path_buf(), false),
+            (tmp.path().join("absent"), true),
+        ] {
+            symlink(target, &dest)?;
+            let report = run_preflight(&paths, &discovery, &targets, None, &options)?;
+            assert!(report.blocked);
+            assert_eq!(report.dest_checks.len(), 2);
+            assert!(report.dest_checks.iter().all(|check| check.blocking));
+            assert_eq!(report.diagnostics.len(), if broken { 2 } else { 1 });
+            assert!(
+                report
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == DiagnosticCode::ForeignSymlinkConflict
+                        && d.path.as_deref() == Some(dest.as_path())
+                        && d.target.as_deref() == Some("claude"))
+            );
+            assert!(report.homebrew_symlinks_to_remove.is_empty());
+            fs::remove_file(&dest)?;
+        }
+
+        fs::remove_dir(&skills)?;
+        symlink(tmp.path(), &skills)?;
+        let report = run_preflight(&paths, &discovery, &targets, None, &options)?;
+        assert!(report.blocked);
+        assert!(report.dest_checks.iter().all(|check| check.blocking));
+        assert_eq!(report.diagnostics.len(), 1);
+        assert_eq!(
+            report.diagnostics[0].code,
+            DiagnosticCode::ForeignSymlinkConflict
+        );
+        assert_eq!(
+            report.diagnostics[0].path.as_deref(),
+            Some(skills.as_path())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unmanaged_conflicts_and_apm_transition_are_evaluated_per_route()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let paths = paths(tmp.path());
+        let skills = paths.home.join("skills");
+        let dest = skills.join("skill");
+        fs::create_dir_all(&dest)?;
+        let discovery = discovery([formula("formula", &[("skill", BundleKind::Skill, None)])]);
+        let targets = targets(
+            &skills,
+            &[
+                (HarnessId::Claude, RoutingBackend::Apm),
+                (HarnessId::Codex, RoutingBackend::Symlink),
+                (HarnessId::Gemini, RoutingBackend::Skipped),
+            ],
+        );
+        let mut options = PreflightOptions::default();
+        let report = run_preflight(&paths, &discovery, &targets, None, &options)?;
+        assert!(report.blocked);
+        assert_eq!(report.dest_checks.len(), 2);
+        assert_eq!(report.diagnostics.len(), 1);
+        assert_eq!(
+            report.diagnostics[0].code,
+            DiagnosticCode::UnmanagedDirConflict
+        );
+        assert_eq!(report.diagnostics[0].severity, Severity::Error);
+        options.force = true;
+        let report = run_preflight(&paths, &discovery, &targets, None, &options)?;
+        assert!(!report.blocked);
+        assert_eq!(report.diagnostics.len(), 1);
+        assert_eq!(report.diagnostics[0].severity, Severity::Warning);
+
+        let ledger = ledger(&paths, &dest, BackendKind::Apm, None);
+        options.force = false;
+        let report = run_preflight(&paths, &discovery, &targets, Some(&ledger), &options)?;
+        assert!(report.blocked);
+        assert!(!report.dest_checks[0].blocking);
+        assert!(report.dest_checks[1].blocking);
+        assert_eq!(report.diagnostics[0].target.as_deref(), Some("codex"));
+        options.transitioning_apm_targets.insert(HarnessId::Codex);
+        let report = run_preflight(&paths, &discovery, &targets, Some(&ledger), &options)?;
+        assert!(!report.blocked);
+        assert!(report.dest_checks.iter().all(|check| !check.blocking));
+        assert!(report.diagnostics.is_empty());
+        assert!(dest.is_dir());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apm_cleanup_keeps_identity_and_is_deduplicated_for_shared_destinations()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let paths = paths(tmp.path());
+        let skills = paths.home.join("skills");
+        let dest = skills.join("skill");
+        let source = paths.brew_opt_dir().join("formula/skill");
+        fs::create_dir_all(&source)?;
+        fs::create_dir_all(&skills)?;
+        symlink(&source, &dest)?;
+        let discovery = discovery([formula("formula", &[("skill", BundleKind::Skill, None)])]);
+        let targets = targets(
+            &skills,
+            &[
+                (HarnessId::Claude, RoutingBackend::Apm),
+                (HarnessId::Codex, RoutingBackend::Apm),
+                (HarnessId::Gemini, RoutingBackend::Symlink),
+            ],
+        );
+        let options = PreflightOptions::default();
+        let identity = capture_file_identity(&dest)?;
+        assert!(identity.is_some());
+        for broken in [false, true] {
+            if broken {
+                fs::remove_dir(&source)?;
+            }
+            let report = run_preflight(&paths, &discovery, &targets, None, &options)?;
+            assert!(!report.blocked);
+            assert_eq!(report.dest_checks.len(), 3);
+            assert_eq!(
+                report
+                    .dest_checks
+                    .iter()
+                    .map(|check| check.requires_homebrew_symlink_cleanup)
+                    .collect::<Vec<_>>(),
+                [true, true, false]
+            );
+            assert_eq!(
+                report.homebrew_symlinks_to_remove,
+                [(dest.clone(), identity)]
+            );
+            assert_eq!(report.diagnostics.len(), usize::from(broken));
+            if broken {
+                assert_eq!(report.diagnostics[0].code, DiagnosticCode::BrokenSymlink);
+                assert_eq!(report.diagnostics[0].severity, Severity::Warning);
+            }
+            assert_eq!(capture_file_identity(&dest)?, identity);
+        }
+        Ok(())
+    }
 
     #[test]
     fn toctou_file_identity_detects_missing_and_replaced_entries()
