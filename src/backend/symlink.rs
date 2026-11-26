@@ -1,6 +1,8 @@
-use std::fs;
+use std::fs::{self, DirBuilder, File};
 use std::io::ErrorKind;
-use std::path::{Component, Path, PathBuf, absolute};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::backend::{ActionPhase, ActionResult, ActionStatus, SkillBackend, SyncAction};
@@ -8,7 +10,9 @@ use crate::discovery::hash_skill_tree;
 use crate::error::AppError;
 use crate::ledger::BackendKind;
 use crate::paths::AppPaths;
-use crate::preflight::{DestOrigin, FileIdentity, classify_destination, verify_file_identity};
+use crate::preflight::{
+    DestOrigin, FileIdentity, capture_file_identity, classify_destination, verify_file_identity,
+};
 
 static TEMP_LINK_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -27,10 +31,22 @@ impl SymlinkBackend {
                 "Homebrew prefix must not be empty".to_owned(),
             ));
         }
+        if !brew_prefix.is_absolute() {
+            return Err(AppError::Symlink(format!(
+                "Homebrew prefix must be an absolute path: {}",
+                brew_prefix.display()
+            )));
+        }
         if source.as_os_str().is_empty() {
             return Err(AppError::Symlink(
                 "symlink source path must not be empty".to_owned(),
             ));
+        }
+        if !source.is_absolute() {
+            return Err(AppError::Symlink(format!(
+                "symlink source path must be absolute: {}",
+                source.display()
+            )));
         }
         if brew_prefix
             .components()
@@ -128,6 +144,22 @@ impl SkillBackend for SymlinkBackend {
             if action.phase() != phase || !is_symlink_action(action) {
                 continue;
             }
+            if let SyncAction::RemoveHomebrewSymlink {
+                path,
+                expected_identity: None,
+                ..
+            }
+            | SyncAction::PruneSymlink {
+                path,
+                expected_identity: None,
+                ..
+            } = action
+            {
+                return Err(AppError::Symlink(format!(
+                    "refusing to unlink `{}` without verified expected_identity",
+                    path.display()
+                )));
+            }
             if dry_run {
                 results.push(ActionResult {
                     action: action.clone(),
@@ -149,17 +181,25 @@ impl SkillBackend for SymlinkBackend {
                     ..
                 } => apply_remove_symlink(paths, path, *expected_identity, false, action)?,
                 SyncAction::CreateOrUpdateSymlink {
+                    target,
                     source_dir,
                     destination_path,
                     overwrite_unmanaged_dir,
                     ..
-                } => apply_create_or_update_symlink(
-                    paths,
-                    source_dir,
-                    destination_path,
-                    *overwrite_unmanaged_dir,
-                    action,
-                )?,
+                } => {
+                    if *target == crate::targets::HarnessId::Opencode
+                        && let Some(override_dir) = &paths.opencode_skills_dir_override
+                    {
+                        validate_opencode_override_path(override_dir)?;
+                    }
+                    apply_create_or_update_symlink(
+                        paths,
+                        source_dir,
+                        destination_path,
+                        *overwrite_unmanaged_dir,
+                        action,
+                    )?
+                }
                 _ => continue,
             };
             results.push(result);
@@ -177,6 +217,115 @@ const fn is_symlink_action(action: &SyncAction) -> bool {
     )
 }
 
+fn validate_opencode_override_path(override_dir: &Path) -> Result<(), AppError> {
+    if override_dir.as_os_str().is_empty() {
+        return Err(AppError::Symlink(
+            "OPENCODE_SKILLS_DIR override must not be empty".to_owned(),
+        ));
+    }
+    if !override_dir.is_absolute() {
+        return Err(AppError::Symlink(format!(
+            "OPENCODE_SKILLS_DIR override must be an absolute path: {}",
+            override_dir.display()
+        )));
+    }
+    if override_dir
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(AppError::Symlink(format!(
+            "OPENCODE_SKILLS_DIR override contains parent-directory traversal: {}",
+            override_dir.display()
+        )));
+    }
+    Ok(())
+}
+
+fn validate_destination_path(dest_path: &Path) -> Result<PathBuf, AppError> {
+    if dest_path.as_os_str().is_empty() {
+        return Err(AppError::Symlink(
+            "destination path must not be empty".to_owned(),
+        ));
+    }
+    if !dest_path.is_absolute() {
+        return Err(AppError::Symlink(format!(
+            "destination path must be absolute: {}",
+            dest_path.display()
+        )));
+    }
+    let mut normalized = PathBuf::new();
+    for component in dest_path.components() {
+        match component {
+            Component::ParentDir => {
+                return Err(AppError::Symlink(format!(
+                    "destination path contains parent-directory traversal: {}",
+                    dest_path.display()
+                )));
+            }
+            Component::CurDir => {}
+            other => normalized.push(other),
+        }
+    }
+    if normalized.file_name().is_none() || normalized.parent().is_none() {
+        return Err(AppError::Symlink(format!(
+            "destination path `{}` must name an entry inside a parent directory",
+            dest_path.display()
+        )));
+    }
+    Ok(normalized)
+}
+
+#[cfg(unix)]
+fn identity_from_metadata(meta: &fs::Metadata) -> FileIdentity {
+    FileIdentity {
+        dev: meta.dev(),
+        ino: meta.ino(),
+    }
+}
+
+#[cfg(not(unix))]
+fn identity_from_metadata(_meta: &fs::Metadata) -> FileIdentity {
+    FileIdentity { dev: 0, ino: 0 }
+}
+
+fn capture_verified_dir_identity(dir: &Path) -> Result<FileIdentity, AppError> {
+    let lstat_meta = fs::symlink_metadata(dir).map_err(|err| AppError::io(dir, err))?;
+    if lstat_meta.file_type().is_symlink() {
+        return Err(AppError::Symlink(format!(
+            "refusing to operate inside symlinked parent directory `{}`",
+            dir.display()
+        )));
+    }
+    if !lstat_meta.is_dir() {
+        return Err(AppError::Symlink(format!(
+            "parent path `{}` is not a directory",
+            dir.display()
+        )));
+    }
+    let dir_file = File::open(dir).map_err(|err| AppError::io(dir, err))?;
+    let fd_meta = dir_file.metadata().map_err(|err| AppError::io(dir, err))?;
+    let id = identity_from_metadata(&lstat_meta);
+    if !fd_meta.is_dir() || identity_from_metadata(&fd_meta) != id {
+        return Err(AppError::Symlink(format!(
+            "parent directory `{}` changed identity during verification",
+            dir.display()
+        )));
+    }
+    Ok(id)
+}
+
+fn verify_dir_unchanged(dir: &Path, expected: FileIdentity) -> Result<(), AppError> {
+    let meta = fs::symlink_metadata(dir).map_err(|err| AppError::io(dir, err))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() || identity_from_metadata(&meta) != expected
+    {
+        return Err(AppError::Symlink(format!(
+            "TOCTOU mismatch: parent directory `{}` changed before mutation",
+            dir.display()
+        )));
+    }
+    Ok(())
+}
+
 fn apply_remove_symlink(
     paths: &AppPaths,
     path: &Path,
@@ -184,48 +333,56 @@ fn apply_remove_symlink(
     require_homebrew_origin: bool,
     action: &SyncAction,
 ) -> Result<ActionResult, AppError> {
-    check_ancestors_safe(paths, path, false)?;
+    let dest_path = validate_destination_path(path)?;
+    let expected = expected_identity.ok_or_else(|| {
+        AppError::Symlink(format!(
+            "refusing to unlink `{}` without verified expected_identity",
+            dest_path.display()
+        ))
+    })?;
 
-    let meta = match fs::symlink_metadata(path) {
+    check_ancestors_safe(paths, &dest_path, false)?;
+
+    let parent = dest_path.parent().ok_or_else(|| {
+        AppError::Symlink(format!(
+            "destination `{}` has no parent directory",
+            dest_path.display()
+        ))
+    })?;
+
+    let meta = match fs::symlink_metadata(&dest_path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == ErrorKind::NotFound => {
-            if let Some(expected) = expected_identity {
-                return Err(AppError::Symlink(format!(
-                    "TOCTOU mismatch at `{}`: expected symlink identity ({}, {}) vanished before unlink",
-                    path.display(),
-                    expected.dev,
-                    expected.ino
-                )));
-            }
-            return Ok(ActionResult {
-                action: action.clone(),
-                status: ActionStatus::Skipped,
-                detail: Some("symlink already absent".to_owned()),
-            });
+            return Err(AppError::Symlink(format!(
+                "TOCTOU mismatch at `{}`: expected symlink identity ({}, {}) vanished before unlink",
+                dest_path.display(),
+                expected.dev,
+                expected.ino
+            )));
         }
-        Err(err) => return Err(AppError::io(path, err)),
+        Err(err) => return Err(AppError::io(&dest_path, err)),
     };
 
     if !meta.file_type().is_symlink() {
         return Err(AppError::Symlink(format!(
             "refusing to unlink non-symlink at `{}`",
-            path.display()
+            dest_path.display()
         )));
     }
 
-    if let Some(expected) = expected_identity
-        && !verify_file_identity(path, expected)?
-    {
+    if !verify_file_identity(&dest_path, expected)? {
         return Err(AppError::Symlink(format!(
             "TOCTOU identity mismatch at `{}`: expected ({}, {}) changed before unlink",
-            path.display(),
+            dest_path.display(),
             expected.dev,
             expected.ino
         )));
     }
 
+    let parent_identity = capture_verified_dir_identity(parent)?;
+
     if require_homebrew_origin {
-        match classify_destination(paths, path, None)? {
+        match classify_destination(paths, &dest_path, None)? {
             DestOrigin::HomebrewSymlink { .. }
             | DestOrigin::BrokenSymlink {
                 is_homebrew_owned: true,
@@ -234,13 +391,13 @@ fn apply_remove_symlink(
             other => {
                 return Err(AppError::Symlink(format!(
                     "refusing to remove non-Homebrew symlink at `{}` (classified as {other:?})",
-                    path.display()
+                    dest_path.display()
                 )));
             }
         }
     }
 
-    fs::remove_file(path).map_err(|err| AppError::io(path, err))?;
+    stage_and_unlink_verified_symlink(&dest_path, expected, parent_identity)?;
     Ok(ActionResult {
         action: action.clone(),
         status: ActionStatus::Applied,
@@ -256,13 +413,23 @@ fn apply_create_or_update_symlink(
     action: &SyncAction,
 ) -> Result<ActionResult, AppError> {
     SymlinkBackend::verify_opt_source(&paths.brew_prefix, source_dir)?;
+    let dest_path = validate_destination_path(destination_path)?;
     // Verify existing ancestors and create any missing parent directories component-by-component.
-    check_ancestors_safe(paths, destination_path, true)?;
+    check_ancestors_safe(paths, &dest_path, true)?;
 
-    match fs::symlink_metadata(destination_path) {
+    let parent = dest_path.parent().ok_or_else(|| {
+        AppError::Symlink(format!(
+            "destination `{}` has no parent directory",
+            dest_path.display()
+        ))
+    })?;
+    let parent_identity = capture_verified_dir_identity(parent)?;
+
+    match fs::symlink_metadata(&dest_path) {
         Ok(meta) if meta.file_type().is_symlink() => {
-            let current_target = fs::read_link(destination_path)
-                .map_err(|err| AppError::io(destination_path, err))?;
+            let expected_link_identity = identity_from_metadata(&meta);
+            let current_target =
+                fs::read_link(&dest_path).map_err(|err| AppError::io(&dest_path, err))?;
             if current_target == source_dir {
                 return Ok(ActionResult {
                     action: action.clone(),
@@ -272,7 +439,7 @@ fn apply_create_or_update_symlink(
             }
 
             // Never overwrite a foreign symlink, even when `--force` (`overwrite_unmanaged_dir`) is true.
-            match classify_destination(paths, destination_path, None)? {
+            match classify_destination(paths, &dest_path, None)? {
                 DestOrigin::HomebrewSymlink { .. }
                 | DestOrigin::BrokenSymlink {
                     is_homebrew_owned: true,
@@ -281,7 +448,7 @@ fn apply_create_or_update_symlink(
                 DestOrigin::SymlinkedAncestor { ancestor } => {
                     return Err(AppError::Symlink(format!(
                         "refusing to replace symlink at `{}`: symlinked ancestor `{}`",
-                        destination_path.display(),
+                        dest_path.display(),
                         ancestor.display()
                     )));
                 }
@@ -293,19 +460,24 @@ fn apply_create_or_update_symlink(
                 } => {
                     return Err(AppError::Symlink(format!(
                         "refusing to overwrite foreign symlink `{}` -> `{}`",
-                        destination_path.display(),
+                        dest_path.display(),
                         link_target.display()
                     )));
                 }
                 other => {
                     return Err(AppError::Symlink(format!(
                         "refusing to replace unexpected destination `{}` ({other:?})",
-                        destination_path.display()
+                        dest_path.display()
                     )));
                 }
             }
 
-            atomic_replace_symlink(source_dir, destination_path)?;
+            atomic_replace_symlink(
+                source_dir,
+                &dest_path,
+                expected_link_identity,
+                parent_identity,
+            )?;
             Ok(ActionResult {
                 action: action.clone(),
                 status: ActionStatus::Applied,
@@ -316,45 +488,45 @@ fn apply_create_or_update_symlink(
             if !overwrite_unmanaged_dir {
                 return Err(AppError::Symlink(format!(
                     "refusing to overwrite real directory `{}` without --force",
-                    destination_path.display()
+                    dest_path.display()
                 )));
             }
-            replace_real_dir_with_symlink(source_dir, destination_path)?;
+            let expected_dir_identity = identity_from_metadata(&meta);
+            replace_real_dir_with_symlink(
+                source_dir,
+                &dest_path,
+                expected_dir_identity,
+                parent_identity,
+            )?;
             Ok(ActionResult {
                 action: action.clone(),
                 status: ActionStatus::Applied,
                 detail: Some("replaced real directory with opt symlink".to_owned()),
             })
         }
-        Ok(_) => {
-            if !overwrite_unmanaged_dir {
-                return Err(AppError::Symlink(format!(
-                    "refusing to overwrite existing file `{}` without --force",
-                    destination_path.display()
-                )));
-            }
-            atomic_replace_symlink(source_dir, destination_path)?;
-            Ok(ActionResult {
-                action: action.clone(),
-                status: ActionStatus::Applied,
-                detail: Some("replaced existing file with opt symlink".to_owned()),
-            })
-        }
+        Ok(_) => Err(AppError::Symlink(format!(
+            "refusing to overwrite unmanaged non-directory entry `{}` (--force only replaces unmanaged directories)",
+            dest_path.display()
+        ))),
         Err(err) if err.kind() == ErrorKind::NotFound => {
-            create_symlink_fresh(source_dir, destination_path)?;
+            verify_dir_unchanged(parent, parent_identity)?;
+            create_symlink_fresh(source_dir, &dest_path)?;
             Ok(ActionResult {
                 action: action.clone(),
                 status: ActionStatus::Applied,
                 detail: Some("created opt symlink".to_owned()),
             })
         }
-        Err(err) => Err(AppError::io(destination_path, err)),
+        Err(err) => Err(AppError::io(&dest_path, err)),
     }
 }
 
-/// Inspect every ancestor below the nearest trusted root (`home`, `project_dir`, `xdg_config_home`,
-/// and explicit `opencode_skills_dir_override`). Fails closed with `AppError::Symlink` if any
-/// ancestor is a symlink, a non-directory, or escapes its trusted root.
+/// Inspect every ancestor below the nearest verified root (`home`, `project_dir`, `xdg_config_home`)
+/// or from `/` when outside those roots (such as `opencode_skills_dir_override`).
+///
+/// Never skips ancestor symlink verification for `opencode_skills_dir_override`, rejects any
+/// relative path or `..` component, and allows macOS `/var -> private/var` and `/tmp -> private/tmp`
+/// symlinks ONLY at the top level.
 ///
 /// When `create_missing` is `true`, missing ancestor directories are created one component at a time
 /// only after verifying every preceding ancestor.
@@ -363,43 +535,27 @@ fn check_ancestors_safe(
     dest_path: &Path,
     create_missing: bool,
 ) -> Result<(), AppError> {
-    let absolute_dest: PathBuf = absolute(dest_path)
-        .map_err(|err| AppError::io(dest_path, err))?
-        .components()
-        .collect();
-    if matches!(
-        absolute_dest.components().next_back(),
-        Some(Component::ParentDir)
-    ) {
-        return Err(AppError::Symlink(format!(
-            "destination ends in a parent-directory component: {}",
-            dest_path.display()
-        )));
-    }
+    let normalized_dest = validate_destination_path(dest_path)?;
 
     let mut trusted_roots: Vec<PathBuf> = Vec::new();
     for root in [&paths.home, &paths.project_dir, &paths.xdg_config_home] {
-        if !root.as_os_str().is_empty() {
-            let normalized: PathBuf = absolute(root)
-                .map_err(|err| AppError::io(root, err))?
+        if !root.as_os_str().is_empty()
+            && root.is_absolute()
+            && !root
                 .components()
+                .any(|component| matches!(component, Component::ParentDir))
+        {
+            let normalized: PathBuf = root
+                .components()
+                .filter(|component| !matches!(component, Component::CurDir))
                 .collect();
             trusted_roots.push(normalized);
         }
     }
-    if let Some(override_dir) = &paths.opencode_skills_dir_override
-        && !override_dir.as_os_str().is_empty()
-    {
-        let normalized: PathBuf = absolute(override_dir)
-            .map_err(|err| AppError::io(override_dir, err))?
-            .components()
-            .collect();
-        trusted_roots.push(normalized);
-    }
 
-    let mut ancestors = Vec::new();
+    let mut ancestors_below_root = Vec::new();
     let mut matched_root: Option<&Path> = None;
-    for ancestor in absolute_dest.ancestors().skip(1) {
+    for ancestor in normalized_dest.ancestors().skip(1) {
         if let Some(root) = trusted_roots.iter().find(|root| root.as_path() == ancestor) {
             matched_root = Some(root.as_path());
             break;
@@ -407,45 +563,22 @@ fn check_ancestors_safe(
         if ancestor.parent().is_none() {
             break;
         }
-        ancestors.push(ancestor);
+        ancestors_below_root.push(ancestor);
     }
 
-    if create_missing && let Some(root) = matched_root {
+    if let Some(root) = matched_root {
         match fs::symlink_metadata(root) {
-            Ok(_) => {}
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                fs::create_dir_all(root).map_err(|io_err| AppError::io(root, io_err))?;
-            }
-            Err(err) => return Err(AppError::io(root, err)),
-        }
-    }
-
-    let mut depth = 0usize;
-    for ancestor in ancestors.into_iter().rev() {
-        if ancestor.file_name().is_none() {
-            if depth == 0 {
-                return Err(AppError::Symlink(format!(
-                    "destination leaves its trusted root: {}",
-                    dest_path.display()
-                )));
-            }
-            depth -= 1;
-        } else {
-            depth += 1;
-        }
-
-        match fs::symlink_metadata(ancestor) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 return Err(AppError::Symlink(format!(
-                    "refusing to traverse symlinked ancestor `{}` for `{}`",
-                    ancestor.display(),
+                    "refusing to traverse symlinked root directory `{}` for `{}`",
+                    root.display(),
                     dest_path.display()
                 )));
             }
             Ok(meta) if !meta.is_dir() => {
                 return Err(AppError::Symlink(format!(
-                    "ancestor `{}` is not a directory for `{}`",
-                    ancestor.display(),
+                    "root `{}` is not a directory for `{}`",
+                    root.display(),
                     dest_path.display()
                 )));
             }
@@ -454,26 +587,115 @@ fn check_ancestors_safe(
                 if !create_missing {
                     return Ok(());
                 }
-                match fs::create_dir(ancestor) {
-                    Ok(()) => {}
-                    Err(create_err) if create_err.kind() == ErrorKind::AlreadyExists => {
-                        let recheck = fs::symlink_metadata(ancestor)
-                            .map_err(|io_err| AppError::io(ancestor, io_err))?;
-                        if recheck.file_type().is_symlink() || !recheck.is_dir() {
-                            return Err(AppError::Symlink(format!(
-                                "ancestor `{}` became a symlink or non-directory during creation",
-                                ancestor.display()
-                            )));
-                        }
-                    }
-                    Err(create_err) => return Err(AppError::io(ancestor, create_err)),
-                }
+                walk_and_verify_from_fs_root(root, dest_path, true)?;
             }
-            Err(err) => return Err(AppError::io(ancestor, err)),
+            Err(err) => return Err(AppError::io(root, err)),
         }
+
+        // Below a verified trusted root, zero symlinks are permitted at any component.
+        for ancestor in ancestors_below_root.into_iter().rev() {
+            if !verify_or_create_dir_component(ancestor, dest_path, create_missing, false)? {
+                return Ok(());
+            }
+        }
+        return Ok(());
     }
 
+    // Outside trusted roots (including `opencode_skills_dir_override`): walk every component
+    // from filesystem root `/` down to `normalized_dest.parent()`.
+    if let Some(parent) = normalized_dest.parent() {
+        walk_and_verify_from_fs_root(parent, dest_path, create_missing)?;
+    }
     Ok(())
+}
+
+/// Walk every directory component from `/` down to `target_dir` inclusive, allowing only
+/// macOS top-level `/var -> private/var` and `/tmp -> private/tmp` symlinks.
+fn walk_and_verify_from_fs_root(
+    target_dir: &Path,
+    dest_path: &Path,
+    create_missing: bool,
+) -> Result<(), AppError> {
+    let mut components = Vec::new();
+    for ancestor in target_dir.ancestors() {
+        if ancestor.parent().is_none() {
+            break;
+        }
+        components.push(ancestor);
+    }
+    for component in components.into_iter().rev() {
+        if !verify_or_create_dir_component(component, dest_path, create_missing, true)? {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+/// Verify a single directory component is not a symlink (or is an allowed macOS top-level symlink
+/// when `allow_macos_top_level` is true). Returns `Ok(false)` when missing and `!create_missing`.
+fn verify_or_create_dir_component(
+    ancestor: &Path,
+    dest_path: &Path,
+    create_missing: bool,
+    allow_macos_top_level: bool,
+) -> Result<bool, AppError> {
+    match fs::symlink_metadata(ancestor) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            if allow_macos_top_level && is_allowed_macos_top_level_symlink(ancestor) {
+                return Ok(true);
+            }
+            Err(AppError::Symlink(format!(
+                "refusing to traverse symlinked ancestor `{}` for `{}`",
+                ancestor.display(),
+                dest_path.display()
+            )))
+        }
+        Ok(meta) if !meta.is_dir() => Err(AppError::Symlink(format!(
+            "ancestor `{}` is not a directory for `{}`",
+            ancestor.display(),
+            dest_path.display()
+        ))),
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            if !create_missing {
+                return Ok(false);
+            }
+            match fs::create_dir(ancestor) {
+                Ok(()) => Ok(true),
+                Err(create_err) if create_err.kind() == ErrorKind::AlreadyExists => {
+                    let recheck = fs::symlink_metadata(ancestor)
+                        .map_err(|io_err| AppError::io(ancestor, io_err))?;
+                    if recheck.file_type().is_symlink() || !recheck.is_dir() {
+                        return Err(AppError::Symlink(format!(
+                            "ancestor `{}` became a symlink or non-directory during creation",
+                            ancestor.display()
+                        )));
+                    }
+                    Ok(true)
+                }
+                Err(create_err) => Err(AppError::io(ancestor, create_err)),
+            }
+        }
+        Err(err) => Err(AppError::io(ancestor, err)),
+    }
+}
+
+fn is_allowed_macos_top_level_symlink(path: &Path) -> bool {
+    if !cfg!(target_os = "macos") {
+        return false;
+    }
+    let expected_targets: &[&Path] = if path == Path::new("/var") {
+        &[Path::new("private/var"), Path::new("/private/var")]
+    } else if path == Path::new("/tmp") {
+        &[Path::new("private/tmp"), Path::new("/private/tmp")]
+    } else {
+        return false;
+    };
+    let Ok(link_target) = fs::read_link(path) else {
+        return false;
+    };
+    expected_targets.contains(&link_target.as_path())
+        && fs::metadata(path).is_ok_and(|meta| meta.is_dir())
 }
 
 #[cfg(unix)]
@@ -490,41 +712,155 @@ fn create_symlink_fresh(_source_dir: &Path, _destination_path: &Path) -> Result<
 }
 
 #[cfg(unix)]
-fn create_sibling_temp_symlink(source_dir: &Path, parent: &Path) -> Result<PathBuf, AppError> {
+fn create_private_staging_dir(parent: &Path, prefix: &str) -> Result<PathBuf, AppError> {
+    use std::os::unix::fs::DirBuilderExt;
+
     let pid = std::process::id();
+    let mut builder = DirBuilder::new();
+    builder.mode(0o700);
     for _ in 0..64 {
         let seq = TEMP_LINK_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let candidate = parent.join(format!(".aitools-link-{pid}-{seq}.tmp"));
-        match std::os::unix::fs::symlink(source_dir, &candidate) {
+        let candidate = parent.join(format!(".aitools-{prefix}-{pid}-{seq}.tmp"));
+        match builder.create(&candidate) {
             Ok(()) => return Ok(candidate),
             Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(AppError::io(&candidate, err)),
         }
     }
     Err(AppError::Symlink(format!(
-        "failed to allocate unique temporary symlink inside `{}`",
+        "failed to allocate private staging directory inside `{}`",
         parent.display()
     )))
 }
 
 #[cfg(unix)]
-fn atomic_replace_symlink(source_dir: &Path, destination_path: &Path) -> Result<(), AppError> {
+fn stage_and_unlink_verified_symlink(
+    destination_path: &Path,
+    expected_identity: FileIdentity,
+    expected_parent_identity: FileIdentity,
+) -> Result<(), AppError> {
     let parent = destination_path.parent().ok_or_else(|| {
         AppError::Symlink(format!(
             "destination `{}` has no parent directory",
             destination_path.display()
         ))
     })?;
-    let temp_link = create_sibling_temp_symlink(source_dir, parent)?;
-    if let Err(err) = fs::rename(&temp_link, destination_path) {
-        let _ = fs::remove_file(&temp_link);
+    let staging_dir = create_private_staging_dir(parent, "unlink")?;
+    let staged_entry = staging_dir.join("target");
+
+    if let Err(err) = verify_dir_unchanged(parent, expected_parent_identity) {
+        let _ = fs::remove_dir(&staging_dir);
+        return Err(err);
+    }
+    if capture_file_identity(destination_path)? != Some(expected_identity) {
+        let _ = fs::remove_dir(&staging_dir);
+        return Err(AppError::Symlink(format!(
+            "TOCTOU identity mismatch at `{}`: expected ({}, {}) changed before staging unlink",
+            destination_path.display(),
+            expected_identity.dev,
+            expected_identity.ino
+        )));
+    }
+
+    if let Err(err) = fs::rename(destination_path, &staged_entry) {
+        let _ = fs::remove_dir(&staging_dir);
         return Err(AppError::io(destination_path, err));
     }
+
+    let staged_meta = match fs::symlink_metadata(&staged_entry) {
+        Ok(meta) => meta,
+        Err(err) => return Err(AppError::io(&staged_entry, err)),
+    };
+    if !staged_meta.file_type().is_symlink()
+        || identity_from_metadata(&staged_meta) != expected_identity
+    {
+        let recovered = restore_staged_if_absent(&staged_entry, destination_path, &staging_dir);
+        return Err(AppError::Symlink(format!(
+            "TOCTOU mismatch while unlinking `{}`: moved entry did not match expected symlink identity ({}, {}); {}",
+            destination_path.display(),
+            expected_identity.dev,
+            expected_identity.ino,
+            recovered
+        )));
+    }
+
+    fs::remove_file(&staged_entry).map_err(|err| AppError::io(&staged_entry, err))?;
+    let _ = fs::remove_dir(&staging_dir);
     Ok(())
 }
 
 #[cfg(not(unix))]
-fn atomic_replace_symlink(_source_dir: &Path, _destination_path: &Path) -> Result<(), AppError> {
+fn stage_and_unlink_verified_symlink(
+    _destination_path: &Path,
+    _expected_identity: FileIdentity,
+    _expected_parent_identity: FileIdentity,
+) -> Result<(), AppError> {
+    Err(AppError::Symlink(
+        "native symlink backend is only supported on Unix platforms".to_owned(),
+    ))
+}
+
+#[cfg(unix)]
+fn atomic_replace_symlink(
+    source_dir: &Path,
+    destination_path: &Path,
+    expected_link_identity: FileIdentity,
+    expected_parent_identity: FileIdentity,
+) -> Result<(), AppError> {
+    let parent = destination_path.parent().ok_or_else(|| {
+        AppError::Symlink(format!(
+            "destination `{}` has no parent directory",
+            destination_path.display()
+        ))
+    })?;
+    let staging_dir = create_private_staging_dir(parent, "link")?;
+    let temp_link = staging_dir.join("next");
+    if let Err(err) = std::os::unix::fs::symlink(source_dir, &temp_link) {
+        let _ = fs::remove_dir(&staging_dir);
+        return Err(AppError::io(&temp_link, err));
+    }
+
+    if let Err(err) = verify_dir_unchanged(parent, expected_parent_identity) {
+        let _ = fs::remove_file(&temp_link);
+        let _ = fs::remove_dir(&staging_dir);
+        return Err(err);
+    }
+
+    match fs::symlink_metadata(destination_path) {
+        Ok(meta)
+            if meta.file_type().is_symlink()
+                && identity_from_metadata(&meta) == expected_link_identity => {}
+        Ok(_) => {
+            let _ = fs::remove_file(&temp_link);
+            let _ = fs::remove_dir(&staging_dir);
+            return Err(AppError::Symlink(format!(
+                "TOCTOU mismatch at `{}`: existing symlink changed before atomic swap",
+                destination_path.display()
+            )));
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&temp_link);
+            let _ = fs::remove_dir(&staging_dir);
+            return Err(AppError::io(destination_path, err));
+        }
+    }
+
+    if let Err(err) = fs::rename(&temp_link, destination_path) {
+        let _ = fs::remove_file(&temp_link);
+        let _ = fs::remove_dir(&staging_dir);
+        return Err(AppError::io(destination_path, err));
+    }
+    let _ = fs::remove_dir(&staging_dir);
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn atomic_replace_symlink(
+    _source_dir: &Path,
+    _destination_path: &Path,
+    _expected_link_identity: FileIdentity,
+    _expected_parent_identity: FileIdentity,
+) -> Result<(), AppError> {
     Err(AppError::Symlink(
         "native symlink backend is only supported on Unix platforms".to_owned(),
     ))
@@ -534,6 +870,8 @@ fn atomic_replace_symlink(_source_dir: &Path, _destination_path: &Path) -> Resul
 fn replace_real_dir_with_symlink(
     source_dir: &Path,
     destination_path: &Path,
+    expected_dir_identity: FileIdentity,
+    expected_parent_identity: FileIdentity,
 ) -> Result<(), AppError> {
     let parent = destination_path.parent().ok_or_else(|| {
         AppError::Symlink(format!(
@@ -541,48 +879,128 @@ fn replace_real_dir_with_symlink(
             destination_path.display()
         ))
     })?;
-    let temp_link = create_sibling_temp_symlink(source_dir, parent)?;
-    let backup_dir = allocate_sibling_backup_path(parent)?;
+    let staging_dir = create_private_staging_dir(parent, "replace")?;
+    let backup_dir = staging_dir.join("backup");
+
+    if let Err(err) = verify_dir_unchanged(parent, expected_parent_identity) {
+        let _ = fs::remove_dir(&staging_dir);
+        return Err(err);
+    }
+    match fs::symlink_metadata(destination_path) {
+        Ok(meta)
+            if !meta.file_type().is_symlink()
+                && meta.is_dir()
+                && identity_from_metadata(&meta) == expected_dir_identity => {}
+        Ok(_) => {
+            let _ = fs::remove_dir(&staging_dir);
+            return Err(AppError::Symlink(format!(
+                "TOCTOU mismatch at `{}`: directory identity ({}, {}) changed before replacement",
+                destination_path.display(),
+                expected_dir_identity.dev,
+                expected_dir_identity.ino
+            )));
+        }
+        Err(err) => {
+            let _ = fs::remove_dir(&staging_dir);
+            return Err(AppError::io(destination_path, err));
+        }
+    }
 
     if let Err(err) = fs::rename(destination_path, &backup_dir) {
-        let _ = fs::remove_file(&temp_link);
+        let _ = fs::remove_dir(&staging_dir);
         return Err(AppError::io(destination_path, err));
     }
-    if let Err(err) = fs::rename(&temp_link, destination_path) {
-        let _ = fs::remove_file(&temp_link);
-        let _ = fs::rename(&backup_dir, destination_path);
-        return Err(AppError::io(destination_path, err));
+
+    // Verify the moved backup's `(dev, ino)` and type match before publishing or deleting.
+    let backup_meta = match fs::symlink_metadata(&backup_dir) {
+        Ok(meta) => meta,
+        Err(err) => return Err(AppError::io(&backup_dir, err)),
+    };
+    if backup_meta.file_type().is_symlink()
+        || !backup_meta.is_dir()
+        || identity_from_metadata(&backup_meta) != expected_dir_identity
+    {
+        let recovery = restore_staged_if_absent(&backup_dir, destination_path, &staging_dir);
+        return Err(AppError::Symlink(format!(
+            "TOCTOU mismatch replacing `{}`: staged backup identity did not match expected ({}, {}); {}",
+            destination_path.display(),
+            expected_dir_identity.dev,
+            expected_dir_identity.ino,
+            recovery
+        )));
     }
-    fs::remove_dir_all(&backup_dir).map_err(|err| AppError::io(&backup_dir, err))?;
+
+    // Publish exclusively via `symlink()` so a newly appeared competing entry is never overwritten.
+    if let Err(err) = std::os::unix::fs::symlink(source_dir, destination_path) {
+        if err.kind() == ErrorKind::AlreadyExists {
+            return Err(AppError::Symlink(format!(
+                "competing entry appeared at `{}` during directory replacement; original directory preserved at `{}`",
+                destination_path.display(),
+                backup_dir.display()
+            )));
+        }
+        let recovery = restore_staged_if_absent(&backup_dir, destination_path, &staging_dir);
+        return Err(AppError::Symlink(format!(
+            "failed to publish symlink at `{}` ({err}); {recovery}",
+            destination_path.display()
+        )));
+    }
+
+    // Re-verify the staged backup identity immediately before deleting it.
+    verify_and_remove_staged_backup(&backup_dir, expected_dir_identity, &staging_dir)
+}
+
+#[cfg(unix)]
+fn verify_and_remove_staged_backup(
+    backup_dir: &Path,
+    expected_dir_identity: FileIdentity,
+    staging_dir: &Path,
+) -> Result<(), AppError> {
+    let meta = fs::symlink_metadata(backup_dir).map_err(|err| AppError::io(backup_dir, err))?;
+    if meta.file_type().is_symlink()
+        || !meta.is_dir()
+        || identity_from_metadata(&meta) != expected_dir_identity
+    {
+        return Err(AppError::Symlink(format!(
+            "refusing to delete unverified backup `{}`: identity does not match expected ({}, {})",
+            backup_dir.display(),
+            expected_dir_identity.dev,
+            expected_dir_identity.ino
+        )));
+    }
+    fs::remove_dir_all(backup_dir).map_err(|err| AppError::io(backup_dir, err))?;
+    let _ = fs::remove_dir(staging_dir);
     Ok(())
+}
+
+#[cfg(unix)]
+fn restore_staged_if_absent(staged: &Path, destination_path: &Path, staging_dir: &Path) -> String {
+    match fs::symlink_metadata(destination_path) {
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            if fs::rename(staged, destination_path).is_ok() {
+                let _ = fs::remove_dir(staging_dir);
+                "restored entry to original destination".to_owned()
+            } else {
+                format!("entry preserved at `{}`", staged.display())
+            }
+        }
+        _ => format!(
+            "competing entry present; original preserved at `{}`",
+            staged.display()
+        ),
+    }
 }
 
 #[cfg(not(unix))]
 fn replace_real_dir_with_symlink(
     _source_dir: &Path,
     _destination_path: &Path,
+    _expected_dir_identity: FileIdentity,
+    _expected_parent_identity: FileIdentity,
 ) -> Result<(), AppError> {
     Err(AppError::Symlink(
         "native symlink backend is only supported on Unix platforms".to_owned(),
     ))
-}
-
-#[cfg(unix)]
-fn allocate_sibling_backup_path(parent: &Path) -> Result<PathBuf, AppError> {
-    let pid = std::process::id();
-    for _ in 0..64 {
-        let seq = TEMP_LINK_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let candidate = parent.join(format!(".aitools-replace-{pid}-{seq}.tmp"));
-        match fs::symlink_metadata(&candidate) {
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(candidate),
-            Ok(_) => continue,
-            Err(err) => return Err(AppError::io(&candidate, err)),
-        }
-    }
-    Err(AppError::Symlink(format!(
-        "failed to allocate unique backup directory name inside `{}`",
-        parent.display()
-    )))
 }
 
 #[cfg(test)]
@@ -1001,6 +1419,286 @@ mod tests {
             backend.apply_phase(&paths, ActionPhase::ApplySymlinks, &[repair_action], false)?;
         assert_eq!(repaired[0].status, ActionStatus::Applied);
         assert_eq!(fs::read_link(&broken_dest)?, new_src);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_and_remove_homebrew_without_expected_identity_fail_closed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let paths = test_paths(tmp.path());
+        let source_dir = setup_opt_skill(&paths, "ripwire", "ripwire-usage")?;
+        let skills_dir = paths.home.join(".claude/skills");
+        fs::create_dir_all(&skills_dir)?;
+        let restored = skills_dir.join("restored-link");
+        symlink(&source_dir, &restored)?;
+        let absent = skills_dir.join("absent-link");
+
+        let backend = SymlinkBackend;
+        for target_path in [&restored, &absent] {
+            let prune_none = SyncAction::PruneSymlink {
+                phase: ActionPhase::PruneSymlinks,
+                formula: "ripwire".to_owned(),
+                skill: "ripwire-usage".to_owned(),
+                target: HarnessId::Claude,
+                path: target_path.clone(),
+                expected_identity: None,
+            };
+            assert!(matches!(
+                backend.apply_phase(
+                    &paths,
+                    ActionPhase::PruneSymlinks,
+                    std::slice::from_ref(&prune_none),
+                    false
+                ),
+                Err(AppError::Symlink(_))
+            ));
+            assert!(matches!(
+                backend.apply_phase(&paths, ActionPhase::PruneSymlinks, &[prune_none], true),
+                Err(AppError::Symlink(_))
+            ));
+
+            let remove_none = SyncAction::RemoveHomebrewSymlink {
+                phase: ActionPhase::CleanupHomebrewSymlinks,
+                path: target_path.clone(),
+                expected_identity: None,
+            };
+            assert!(matches!(
+                backend.apply_phase(
+                    &paths,
+                    ActionPhase::CleanupHomebrewSymlinks,
+                    std::slice::from_ref(&remove_none),
+                    false
+                ),
+                Err(AppError::Symlink(_))
+            ));
+            assert!(matches!(
+                backend.apply_phase(
+                    &paths,
+                    ActionPhase::CleanupHomebrewSymlinks,
+                    &[remove_none],
+                    true
+                ),
+                Err(AppError::Symlink(_))
+            ));
+        }
+
+        // The existing symlink must remain completely untouched.
+        assert_eq!(fs::read_link(&restored)?, source_dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_paths_and_parent_traversal_fail_closed_for_source_and_dest()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let paths = test_paths(tmp.path());
+        let source_dir = setup_opt_skill(&paths, "ripwire", "ripwire-usage")?;
+
+        // 1. Relative brew_prefix or relative source fails verify_opt_source.
+        assert!(matches!(
+            SymlinkBackend::verify_opt_source(
+                Path::new("relative/brew"),
+                Path::new("relative/brew/opt/ripwire/share/ripwire/skills/ripwire-usage"),
+            ),
+            Err(AppError::Symlink(_))
+        ));
+        assert!(matches!(
+            SymlinkBackend::verify_opt_source(
+                &paths.brew_prefix,
+                Path::new("opt/ripwire/share/ripwire/skills/ripwire-usage"),
+            ),
+            Err(AppError::Symlink(_))
+        ));
+
+        // 2. Relative destination path and `..` traversal in destination fail closed.
+        let backend = SymlinkBackend;
+        for bad_dest in [
+            PathBuf::from("relative/skills/ripwire-usage"),
+            paths.home.join(".claude/skills/../skills/ripwire-usage"),
+        ] {
+            let action = SyncAction::CreateOrUpdateSymlink {
+                phase: ActionPhase::ApplySymlinks,
+                formula: "ripwire".to_owned(),
+                skill: "ripwire-usage".to_owned(),
+                target: HarnessId::Claude,
+                source_dir: source_dir.clone(),
+                destination_path: bad_dest,
+                overwrite_unmanaged_dir: false,
+            };
+            assert!(matches!(
+                backend.apply_phase(&paths, ActionPhase::ApplySymlinks, &[action], false),
+                Err(AppError::Symlink(_))
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unmanaged_regular_file_fails_closed_even_with_force()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let paths = test_paths(tmp.path());
+        let source_dir = setup_opt_skill(&paths, "ripwire", "ripwire-usage")?;
+        let skills_dir = paths.home.join(".claude/skills");
+        fs::create_dir_all(&skills_dir)?;
+        let regular_file = skills_dir.join("ripwire-usage");
+        fs::write(&regular_file, b"precious user file contents")?;
+
+        let backend = SymlinkBackend;
+        for force in [false, true] {
+            let action = SyncAction::CreateOrUpdateSymlink {
+                phase: ActionPhase::ApplySymlinks,
+                formula: "ripwire".to_owned(),
+                skill: "ripwire-usage".to_owned(),
+                target: HarnessId::Claude,
+                source_dir: source_dir.clone(),
+                destination_path: regular_file.clone(),
+                overwrite_unmanaged_dir: force,
+            };
+            assert!(matches!(
+                backend.apply_phase(&paths, ActionPhase::ApplySymlinks, &[action], false),
+                Err(AppError::Symlink(_))
+            ));
+        }
+
+        // File must remain intact and never replaced by a symlink.
+        assert!(fs::symlink_metadata(&regular_file)?.is_file());
+        assert_eq!(fs::read(&regular_file)?, b"precious user file contents");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opencode_override_verifies_all_ancestors_and_rejects_symlinks_and_traversal()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let mut paths = test_paths(tmp.path());
+        let source_dir = setup_opt_skill(&paths, "ripwire", "ripwire-usage")?;
+        let outside = tmp.path().join("outside-target");
+        fs::create_dir_all(&outside)?;
+        let backend = SymlinkBackend;
+
+        // 1. Override outside $HOME with symlinked intermediate + missing nested dirs fails closed.
+        let linked_base = tmp.path().join("opencode-linked");
+        symlink(&outside, &linked_base)?;
+        let nested_override = linked_base.join("nested/skills");
+        paths.opencode_skills_dir_override = Some(nested_override.clone());
+        let action_nested = SyncAction::CreateOrUpdateSymlink {
+            phase: ActionPhase::ApplySymlinks,
+            formula: "ripwire".to_owned(),
+            skill: "ripwire-usage".to_owned(),
+            target: HarnessId::Opencode,
+            source_dir: source_dir.clone(),
+            destination_path: nested_override.join("ripwire-usage"),
+            overwrite_unmanaged_dir: false,
+        };
+        assert!(matches!(
+            backend.apply_phase(&paths, ActionPhase::ApplySymlinks, &[action_nested], false),
+            Err(AppError::Symlink(_))
+        ));
+        assert!(!outside.join("nested").exists());
+
+        // 2. Override directory itself being a symlink fails closed.
+        paths.opencode_skills_dir_override = Some(linked_base.clone());
+        let action_direct = SyncAction::CreateOrUpdateSymlink {
+            phase: ActionPhase::ApplySymlinks,
+            formula: "ripwire".to_owned(),
+            skill: "ripwire-usage".to_owned(),
+            target: HarnessId::Opencode,
+            source_dir: source_dir.clone(),
+            destination_path: linked_base.join("ripwire-usage"),
+            overwrite_unmanaged_dir: false,
+        };
+        assert!(matches!(
+            backend.apply_phase(&paths, ActionPhase::ApplySymlinks, &[action_direct], false),
+            Err(AppError::Symlink(_))
+        ));
+        assert!(!outside.join("ripwire-usage").exists());
+
+        // 3. Valid real override outside $HOME creates missing components safely and succeeds.
+        let clean_override = tmp.path().join("custom-opencode/nested/skills");
+        paths.opencode_skills_dir_override = Some(clean_override.clone());
+        let dest = clean_override.join("ripwire-usage");
+        let action_ok = SyncAction::CreateOrUpdateSymlink {
+            phase: ActionPhase::ApplySymlinks,
+            formula: "ripwire".to_owned(),
+            skill: "ripwire-usage".to_owned(),
+            target: HarnessId::Opencode,
+            source_dir: source_dir.clone(),
+            destination_path: dest.clone(),
+            overwrite_unmanaged_dir: false,
+        };
+        let applied =
+            backend.apply_phase(&paths, ActionPhase::ApplySymlinks, &[action_ok], false)?;
+        assert_eq!(applied[0].status, ActionStatus::Applied);
+        assert_eq!(fs::read_link(&dest)?, source_dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dir_replacement_and_backup_disposal_refuse_unverified_identities()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let paths = test_paths(tmp.path());
+        let source_dir = setup_opt_skill(&paths, "ripwire", "ripwire-usage")?;
+        let skills_dir = paths.home.join(".claude/skills");
+        fs::create_dir_all(&skills_dir)?;
+        let parent_id = capture_verified_dir_identity(&skills_dir)?;
+
+        let existing_dir = skills_dir.join("ripwire-usage");
+        fs::create_dir_all(&existing_dir)?;
+        fs::write(existing_dir.join("keep.txt"), b"important")?;
+        let actual_dir_id = capture_file_identity(&existing_dir)?.ok_or("expected dir id")?;
+        let wrong_dir_id = FileIdentity {
+            dev: actual_dir_id.dev,
+            ino: actual_dir_id.ino.wrapping_add(1),
+        };
+
+        // 1. Wrong expected dir identity aborts replacement without touching the directory.
+        assert!(matches!(
+            replace_real_dir_with_symlink(&source_dir, &existing_dir, wrong_dir_id, parent_id),
+            Err(AppError::Symlink(_))
+        ));
+        assert!(existing_dir.is_dir());
+        assert_eq!(fs::read(existing_dir.join("keep.txt"))?, b"important");
+
+        // 2. Wrong parent identity aborts replacement without moving or deleting the directory.
+        let wrong_parent_id = FileIdentity {
+            dev: parent_id.dev,
+            ino: parent_id.ino.wrapping_add(1),
+        };
+        assert!(matches!(
+            replace_real_dir_with_symlink(
+                &source_dir,
+                &existing_dir,
+                actual_dir_id,
+                wrong_parent_id
+            ),
+            Err(AppError::Symlink(_))
+        ));
+        assert!(existing_dir.is_dir());
+
+        // 3. Staged backup disposal refuses to delete a directory whose identity does not match.
+        let staging_dir = create_private_staging_dir(&skills_dir, "test")?;
+        let staged_backup = staging_dir.join("backup");
+        fs::create_dir_all(&staged_backup)?;
+        fs::write(staged_backup.join("keep.txt"), b"do-not-delete")?;
+        assert!(matches!(
+            verify_and_remove_staged_backup(&staged_backup, wrong_dir_id, &staging_dir),
+            Err(AppError::Symlink(_))
+        ));
+        assert!(staged_backup.is_dir());
+        assert_eq!(fs::read(staged_backup.join("keep.txt"))?, b"do-not-delete");
+
+        // Matching identity disposes the staged backup cleanly.
+        let staged_id = capture_file_identity(&staged_backup)?.ok_or("expected staged id")?;
+        verify_and_remove_staged_backup(&staged_backup, staged_id, &staging_dir)?;
+        assert!(!staging_dir.exists());
         Ok(())
     }
 }
