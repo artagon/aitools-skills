@@ -195,16 +195,17 @@ pub fn discover_tap_formulae(
                 continue;
             }
         };
-        let Some(tap) = receipt_tap(&receipt) else {
-            result.diagnostics.push(
-                Diagnostic::error(
-                    DiagnosticCode::InvalidPackageManifest,
-                    "Homebrew installation receipt is missing `source.tap`",
-                )
-                .with_formula(&name)
-                .with_path(&receipt_path),
-            );
-            continue;
+        let tap = match receipt_tap(&receipt) {
+            ReceiptTap::Tap(tap) => tap,
+            ReceiptTap::NoTap => continue,
+            ReceiptTap::Invalid(message) => {
+                result.diagnostics.push(
+                    Diagnostic::error(DiagnosticCode::InvalidPackageManifest, message)
+                        .with_formula(&name)
+                        .with_path(&receipt_path),
+                );
+                continue;
+            }
         };
         if !tap.eq_ignore_ascii_case(&options.tap) {
             continue;
@@ -693,13 +694,37 @@ pub(crate) fn read_install_receipt(path: &Path) -> Result<Option<serde_json::Val
         .map_err(|_| "Malformed JSON in Homebrew installation receipt")
 }
 
-pub(crate) fn receipt_tap(receipt: &serde_json::Value) -> Option<String> {
-    receipt
-        .get("source")?
-        .get("tap")?
-        .as_str()
-        .filter(|t| !t.trim().is_empty())
-        .map(ToOwned::to_owned)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ReceiptTap {
+    /// Formula installed from a named Homebrew tap (`"source": { "tap": "org/tap", ... }`).
+    Tap(String),
+    /// Valid Homebrew receipt for a formula installed outside any tap (local `.rb` file or URL),
+    /// where `"source"` is a JSON object and `"tap"` is explicit JSON `null`.
+    NoTap,
+    /// Malformed or incomplete receipt metadata that must fail closed.
+    Invalid(&'static str),
+}
+
+pub(crate) fn receipt_tap(receipt: &serde_json::Value) -> ReceiptTap {
+    let Some(root) = receipt.as_object() else {
+        return ReceiptTap::Invalid("Homebrew installation receipt root is not a JSON object");
+    };
+    let Some(source) = root.get("source").and_then(serde_json::Value::as_object) else {
+        return ReceiptTap::Invalid("Homebrew installation receipt is missing `source` object");
+    };
+    let Some(tap) = source.get("tap") else {
+        return ReceiptTap::Invalid("Homebrew installation receipt is missing `source.tap`");
+    };
+    match tap {
+        serde_json::Value::String(tap) if !tap.trim().is_empty() => ReceiptTap::Tap(tap.clone()),
+        serde_json::Value::String(_) => {
+            ReceiptTap::Invalid("Homebrew installation receipt has an empty `source.tap`")
+        }
+        serde_json::Value::Null => ReceiptTap::NoTap,
+        _ => ReceiptTap::Invalid(
+            "Homebrew installation receipt `source.tap` must be a string or null",
+        ),
+    }
 }
 
 /// Installed version from `source.versions[source.spec]`, then `source.versions.stable`,
@@ -1226,30 +1251,109 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
-    fn diagnoses_receipts_with_missing_or_empty_tap() -> TestResult {
+    fn skips_local_non_tap_formula_receipt_with_null_tap() -> TestResult {
+        let tmp = TempDir::new()?;
+        let brew = tmp.path().join("brew");
+        let alpha = install_formula(&brew, "alpha", TAP)?;
+        write(
+            &alpha.join("skills/alpha-skill/SKILL.md"),
+            &skill_md("Alpha", None),
+        )?;
+
+        let local_keg = brew.join("Cellar/protobuf241/2.4.1");
+        fs::create_dir_all(&local_keg)?;
+        write(
+            &local_keg.join("INSTALL_RECEIPT.json"),
+            r#"{"homebrew_version":"4.4.26","source":{"tap":null,"tap_git_head":null,"spec":"stable","path":"/Users/example/local/protobuf241.rb","versions":{"stable":"2.4.1","head":null,"version_scheme":0}}}"#,
+        )?;
+        write(
+            &local_keg.join("share/protobuf241/skills/local-skill/SKILL.md"),
+            &skill_md("Local", None),
+        )?;
+        std::os::unix::fs::symlink(
+            Path::new("../Cellar/protobuf241/2.4.1"),
+            brew.join("opt/protobuf241"),
+        )?;
+
+        let paths = paths_for(&tmp, &brew)?;
+        let result = discover_tap_formulae(&paths, &DiscoveryOptions::default())?;
+        let names: Vec<&str> = result.formulae.keys().map(String::as_str).collect();
+        assert_eq!(names, vec!["alpha"]);
+        assert!(result.diagnostics.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn diagnoses_receipts_with_missing_empty_or_invalid_tap() -> TestResult {
         let tmp = TempDir::new()?;
         let paths = paths_for(&tmp, &tmp.path().join("brew"))?;
-        for (name, contents) in [
-            ("missing-tap", "{}"),
+        let cases = [
+            ("non-object-root", "[]"),
+            ("missing-source", "{}"),
+            ("null-source", r#"{"source":null}"#),
+            ("non-object-source", r#"{"source":"artagon/aitools"}"#),
+            ("missing-tap-key", r#"{"source":{"spec":"stable"}}"#),
             ("empty-tap", r#"{"source":{"tap":""}}"#),
             ("blank-tap", r#"{"source":{"tap":"  "}}"#),
-        ] {
+            ("numeric-tap", r#"{"source":{"tap":123}}"#),
+            ("bool-tap", r#"{"source":{"tap":true}}"#),
+            ("array-tap", r#"{"source":{"tap":["artagon/aitools"]}}"#),
+            (
+                "object-tap",
+                r#"{"source":{"tap":{"name":"artagon/aitools"}}}"#,
+            ),
+        ];
+        for (name, contents) in cases {
             let receipt = paths.brew_opt_dir().join(name).join("INSTALL_RECEIPT.json");
             write(&receipt, contents)?;
         }
 
         let result = discover_tap_formulae(&paths, &DiscoveryOptions::default())?;
         assert!(result.formulae.is_empty());
-        assert_eq!(result.diagnostics.len(), 3);
-        for name in ["missing-tap", "empty-tap", "blank-tap"] {
+        assert_eq!(result.diagnostics.len(), cases.len());
+        for (name, _) in cases {
             let receipt = paths.brew_opt_dir().join(name).join("INSTALL_RECEIPT.json");
-            assert!(result.diagnostics.iter().any(|diagnostic| {
-                diagnostic.code == DiagnosticCode::InvalidPackageManifest
-                    && diagnostic.severity == Severity::Error
-                    && diagnostic.formula.as_deref() == Some(name)
-                    && diagnostic.path.as_deref() == Some(receipt.as_path())
-            }));
+            assert!(
+                result.diagnostics.iter().any(|diagnostic| {
+                    diagnostic.code == DiagnosticCode::InvalidPackageManifest
+                        && diagnostic.severity == Severity::Error
+                        && diagnostic.formula.as_deref() == Some(name)
+                        && diagnostic.path.as_deref() == Some(receipt.as_path())
+                }),
+                "missing InvalidPackageManifest error for `{name}`"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn receipt_tap_classifies_tap_null_and_invalid_shapes() -> TestResult {
+        assert_eq!(
+            receipt_tap(&serde_json::json!({"source": {"tap": "artagon/aitools"}})),
+            ReceiptTap::Tap("artagon/aitools".to_owned())
+        );
+        assert_eq!(
+            receipt_tap(&serde_json::json!({
+                "source": {"tap": null, "path": "/tmp/protobuf241.rb", "spec": "stable"}
+            })),
+            ReceiptTap::NoTap
+        );
+        for invalid in [
+            serde_json::json!([]),
+            serde_json::json!({}),
+            serde_json::json!({"source": null}),
+            serde_json::json!({"source": {}}),
+            serde_json::json!({"source": {"tap": ""}}),
+            serde_json::json!({"source": {"tap": "   "}}),
+            serde_json::json!({"source": {"tap": 123}}),
+            serde_json::json!({"source": {"tap": false}}),
+        ] {
+            assert!(
+                matches!(receipt_tap(&invalid), ReceiptTap::Invalid(_)),
+                "expected Invalid for {invalid}"
+            );
         }
         Ok(())
     }

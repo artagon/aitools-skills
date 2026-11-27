@@ -8,8 +8,8 @@ use sha2::{Digest, Sha256};
 use crate::backend::{ActionPhase, ExecutionPlan, PlanSummary, SyncAction};
 use crate::config::EffectiveConfig;
 use crate::discovery::{
-    DiscoveredFormula, DiscoveryResult, PackageFormat, SkillBundle, read_install_receipt,
-    receipt_tap,
+    DiscoveredFormula, DiscoveryResult, PackageFormat, ReceiptTap, SkillBundle,
+    read_install_receipt, receipt_tap,
 };
 use crate::error::{AppError, Diagnostic, DiagnosticCode, Severity};
 use crate::ledger::{
@@ -134,10 +134,14 @@ impl HybridPlanner {
             .collect();
 
         // Any harness routed to `Symlink` MUST be excluded from `apm.yml` `targets:`.
-        let symlink_routed_apm_names: BTreeSet<&'static str> = symlink_decisions
+        // Also unconditionally strip legacy `antigravity` from pre-0.1.1 manifests (now managed
+        // via native symlinks at `~/.gemini/antigravity-cli/skills`, avoiding `unknown OpenAPM
+        // target` failures and OpenAPM 0.39+ `~/.gemini/config/skills/` collisions).
+        let mut symlink_routed_apm_names: BTreeSet<&'static str> = symlink_decisions
             .iter()
             .filter_map(|d| d.harness.apm_target_name())
             .collect();
+        symlink_routed_apm_names.insert("antigravity");
 
         let manifest_path =
             resolve_manifest_path(input.paths, input.config.scope, input.apm_manifest);
@@ -811,7 +815,7 @@ fn active_tap<'a>(config: &'a EffectiveConfig, discovery: &'a DiscoveryResult) -
 
 /// Confirm positive evidence that `formula_name` is no longer installed from `active_tap`:
 /// either `<brew_prefix>/opt/<formula>` does not exist on disk, OR its `INSTALL_RECEIPT.json`
-/// genuinely belongs to a different tap.
+/// genuinely belongs to a different tap or a non-tap local/URL formula (`source.tap: null`).
 fn confirm_formula_uninstalled_from_tap(
     paths: &AppPaths,
     formula_name: &str,
@@ -838,9 +842,10 @@ fn confirm_formula_uninstalled_from_tap(
     let receipt_path = opt_prefix.join("INSTALL_RECEIPT.json");
     let reason = match read_install_receipt(&receipt_path) {
         Ok(Some(receipt)) => match receipt_tap(&receipt) {
-            Some(tap) if !tap.eq_ignore_ascii_case(active_tap) => return Ok(()),
-            Some(_) => "Homebrew installation receipt still identifies the active tap",
-            None => "Homebrew installation receipt is missing `source.tap`",
+            ReceiptTap::Tap(tap) if !tap.eq_ignore_ascii_case(active_tap) => return Ok(()),
+            ReceiptTap::NoTap => return Ok(()),
+            ReceiptTap::Tap(_) => "Homebrew installation receipt still identifies the active tap",
+            ReceiptTap::Invalid(message) => message,
         },
         Ok(None) => "Homebrew installation receipt is missing",
         Err(message) => message,
@@ -1764,7 +1769,11 @@ mod tests {
         fs::create_dir_all(&opt)?;
         for contents in [
             None,
+            Some("[]"),
             Some("{}"),
+            Some(r#"{"source":{}}"#),
+            Some(r#"{"source":{"tap":""}}"#),
+            Some(r#"{"source":{"tap":123}}"#),
             Some(r#"{"source":{"tap":"ARTAGON/AITOOLS"}}"#),
         ] {
             if let Some(contents) = contents {
@@ -1775,17 +1784,22 @@ mod tests {
             );
         }
 
-        fs::write(&receipt, r#"{"source":{"tap":"homebrew/core"}}"#)?;
-        let plan = HybridPlanner::plan_sync(&input)?;
-        assert!(
-            matches!(plan.actions.as_slice(), [SyncAction::PruneApmPackage { formula, .. }] if formula == name)
-        );
-        assert!(
-            plan.next_ledger
-                .ok_or("expected next ledger")?
-                .entries
-                .is_empty()
-        );
+        for non_active_receipt in [
+            r#"{"source":{"tap":"homebrew/core"}}"#,
+            r#"{"source":{"tap":null,"path":"/Users/example/local/old-tool.rb","spec":"stable"}}"#,
+        ] {
+            fs::write(&receipt, non_active_receipt)?;
+            let plan = HybridPlanner::plan_sync(&input)?;
+            assert!(
+                matches!(plan.actions.as_slice(), [SyncAction::PruneApmPackage { formula, .. }] if formula == name)
+            );
+            assert!(
+                plan.next_ledger
+                    .ok_or("expected next ledger")?
+                    .entries
+                    .is_empty()
+            );
+        }
         Ok(())
     }
 
@@ -2356,6 +2370,118 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn antigravity_symlink_routing_strips_legacy_antigravity_from_apm_targets()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let paths = test_paths(tmp.path());
+        let formula = make_formula(&paths, "ripwire", PackageFormat::NativeApm, &["ripwire"]);
+        let pkg_path = formula
+            .apm_package_dir
+            .clone()
+            .ok_or("expected native apm dir")?;
+        let discovery = make_discovery(&paths, [formula]);
+        let targets = make_targets(&[
+            (
+                HarnessId::Claude,
+                RoutingBackend::Apm,
+                paths.home.join(".claude/skills"),
+            ),
+            (
+                HarnessId::Antigravity,
+                RoutingBackend::Symlink,
+                paths.home.join(".gemini/antigravity-cli/skills"),
+            ),
+        ]);
+        let preflight = make_preflight(&[("ripwire", "ripwire")]);
+        let manifest = ApmManifestState {
+            path: paths.user_apm_manifest(),
+            exists: true,
+            targets_style: Some(TargetsStyle::Block),
+            targets: vec!["claude".to_owned(), "antigravity".to_owned()],
+            local_apm_deps: vec![pkg_path.to_string_lossy().into_owned()],
+            remote_apm_deps: Vec::new(),
+        };
+        let config = EffectiveConfig::default();
+
+        let plan = HybridPlanner::plan_sync(&PlanInput {
+            paths: &paths,
+            config: &config,
+            discovery: &discovery,
+            targets: &targets,
+            preflight: &preflight,
+            ledger: None,
+            apm_manifest: Some(&manifest),
+            target_update_override: None,
+        })?;
+
+        let reconcile_idx = plan
+            .actions
+            .iter()
+            .position(|a| matches!(a, SyncAction::ReconcileApmManifest { .. }))
+            .ok_or("expected ReconcileApmManifest")?;
+        let symlink_idx = plan
+            .actions
+            .iter()
+            .position(|a| matches!(a, SyncAction::CreateOrUpdateSymlink { .. }))
+            .ok_or("expected CreateOrUpdateSymlink")?;
+        assert!(reconcile_idx < symlink_idx);
+        match &plan.actions[reconcile_idx] {
+            SyncAction::ReconcileApmManifest {
+                desired_targets,
+                trigger_target_narrowing_install,
+                ..
+            } => {
+                assert_eq!(desired_targets, &vec!["claude".to_owned()]);
+                assert!(*trigger_target_narrowing_install);
+            }
+            _ => return Err("unexpected action".into()),
+        }
+
+        // Even when `Antigravity` is NOT selected (or with a Replace override carrying
+        // `antigravity` from `--remove-target`), legacy `antigravity` is stripped cleanly.
+        let claude_only = make_targets(&[(
+            HarnessId::Claude,
+            RoutingBackend::Apm,
+            paths.home.join(".claude/skills"),
+        )]);
+        for override_mode in [
+            None,
+            Some(TargetUpdateMode::Replace(vec![
+                "claude".to_owned(),
+                "antigravity".to_owned(),
+            ])),
+        ] {
+            let plan = HybridPlanner::plan_sync(&PlanInput {
+                paths: &paths,
+                config: &config,
+                discovery: &discovery,
+                targets: &claude_only,
+                preflight: &preflight,
+                ledger: None,
+                apm_manifest: Some(&manifest),
+                target_update_override: override_mode,
+            })?;
+            let reconcile = plan
+                .actions
+                .iter()
+                .find(|a| matches!(a, SyncAction::ReconcileApmManifest { .. }))
+                .ok_or("expected ReconcileApmManifest when Antigravity unselected")?;
+            match reconcile {
+                SyncAction::ReconcileApmManifest {
+                    desired_targets,
+                    trigger_target_narrowing_install,
+                    ..
+                } => {
+                    assert_eq!(desired_targets, &vec!["claude".to_owned()]);
+                    assert!(*trigger_target_narrowing_install);
+                }
+                _ => return Err("unexpected action".into()),
+            }
+        }
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn teardown_rejects_replacement_links_even_when_homebrew_owned()
@@ -2884,11 +3010,19 @@ mod tests {
         // 4. Existing `<brew_prefix>/opt/<formula>` with corrupt receipt fails closed.
         let gone_opt = paths.brew_opt_dir().join("gone");
         fs::create_dir_all(&gone_opt)?;
-        fs::write(gone_opt.join("INSTALL_RECEIPT.json"), b"{not valid json")?;
-        assert!(matches!(
-            HybridPlanner::plan_prune(&paths, &only_gone, &empty_discovery, Some(&ledger)),
-            Err(AppError::Operational { .. })
-        ));
+        for corrupt in [
+            "{not valid json",
+            "{}",
+            r#"{"source":{}}"#,
+            r#"{"source":{"tap":""}}"#,
+            r#"{"source":{"tap":123}}"#,
+        ] {
+            fs::write(gone_opt.join("INSTALL_RECEIPT.json"), corrupt)?;
+            assert!(matches!(
+                HybridPlanner::plan_prune(&paths, &only_gone, &empty_discovery, Some(&ledger)),
+                Err(AppError::Operational { .. })
+            ));
+        }
 
         // 5. Existing `<brew_prefix>/opt/<formula>` with receipt from active tap fails closed.
         fs::write(
@@ -2900,17 +3034,20 @@ mod tests {
             Err(AppError::Operational { .. })
         ));
 
-        // 6. Existing `<brew_prefix>/opt/<formula>` with receipt from a DIFFERENT tap is pruned.
-        fs::write(
-            gone_opt.join("INSTALL_RECEIPT.json"),
-            br#"{"source":{"tap":"homebrew/core"}}"#,
-        )?;
-        let other_tap_plan =
-            HybridPlanner::plan_prune(&paths, &only_gone, &empty_discovery, Some(&ledger))?;
-        assert_eq!(other_tap_plan.summary.planned_apm_prunes, 1);
-        let other_tap_next = other_tap_plan.next_ledger.ok_or("expected next_ledger")?;
-        assert!(!other_tap_next.entries.contains_key("gone"));
-        assert!(other_tap_next.entries.contains_key("other"));
+        // 6. Existing `<brew_prefix>/opt/<formula>` with receipt from a DIFFERENT tap or a
+        // valid local/URL non-tap formula (`source.tap: null`) is pruned.
+        for non_active_receipt in [
+            r#"{"source":{"tap":"homebrew/core"}}"#,
+            r#"{"source":{"tap":null,"path":"/Users/example/local/gone.rb","spec":"stable"}}"#,
+        ] {
+            fs::write(gone_opt.join("INSTALL_RECEIPT.json"), non_active_receipt)?;
+            let other_tap_plan =
+                HybridPlanner::plan_prune(&paths, &only_gone, &empty_discovery, Some(&ledger))?;
+            assert_eq!(other_tap_plan.summary.planned_apm_prunes, 1);
+            let other_tap_next = other_tap_plan.next_ledger.ok_or("expected next_ledger")?;
+            assert!(!other_tap_next.entries.contains_key("gone"));
+            assert!(other_tap_next.entries.contains_key("other"));
+        }
         Ok(())
     }
 

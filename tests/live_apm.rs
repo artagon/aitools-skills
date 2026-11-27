@@ -257,7 +257,7 @@ fn user_sync_installs_both_package_layouts_and_audits_in_global_apm_directory() 
 }
 
 #[test]
-fn reconciling_real_apm_targets_preserves_comment_and_deploys_to_antigravity() -> TestResult {
+fn reconciling_real_apm_targets_preserves_comment_and_symlinks_antigravity() -> TestResult {
     let Some(apm) = LiveApm::new()? else {
         return Ok(());
     };
@@ -271,9 +271,9 @@ fn reconciling_real_apm_targets_preserves_comment_and_deploys_to_antigravity() -
         &[
             "sync",
             "--backend",
-            "apm",
+            "auto",
             "--target",
-            "claude,codex,antigravity",
+            "claude,codex,kiro,antigravity",
         ],
         0,
     )?;
@@ -285,16 +285,62 @@ fn reconciling_real_apm_targets_preserves_comment_and_deploys_to_antigravity() -
     );
     assert_eq!(
         apm.targets()?,
-        BTreeSet::from([
-            "antigravity".to_owned(),
-            "claude".to_owned(),
-            "codex".to_owned()
-        ])
+        BTreeSet::from(["claude".to_owned(), "codex".to_owned(), "kiro".to_owned()])
     );
     for formula in ["alpha", "beta"] {
+        apm.assert_skill("home/.kiro/skills", formula)?;
+        let skill = format!("{formula}-skill");
+        let agy_link = fs::read_link(
+            apm.root
+                .join("home/.gemini/antigravity-cli/skills")
+                .join(&skill),
+        )?;
+        assert!(
+            agy_link.starts_with(apm.root.join("brew/opt").join(formula)),
+            "{agy_link:?}"
+        );
         apm.assert_skill("home/.gemini/antigravity-cli/skills", formula)?;
     }
-    apm.audit_user(&["--backend", "apm"])
+    apm.audit_user(&[])
+}
+
+#[test]
+fn narrowing_real_apm_targets_succeeds_under_ci_env_with_lockfile() -> TestResult {
+    let Some(apm) = LiveApm::new()? else {
+        return Ok(());
+    };
+    apm.add_two_formulae()?;
+    apm.sync_user()?;
+    assert!(
+        apm.root.join("home/.apm/apm.lock.yaml").is_file()
+            || apm.root.join("home/.apm/apm.lock.yml").is_file(),
+        "expected APM lockfile after initial user sync"
+    );
+
+    // OpenAPM 0.39+ auto-enables `--frozen` when `CI` is set and a lockfile exists;
+    // `ApmBackend::run` must strip `CI` so target narrowing still succeeds.
+    let mut cmd = apm.cli()?;
+    cmd.env("CI", "true");
+    run_json(
+        cmd,
+        &[
+            "sync",
+            "--backend",
+            "auto",
+            "--target",
+            "claude,codex",
+            "--legacy-skill-paths",
+        ],
+        0,
+    )?;
+    assert_eq!(apm.targets()?, BTreeSet::from(["claude".to_owned()]));
+    assert!(!apm.root.join("home/.agents/skills/alpha-skill").exists());
+    assert!(
+        fs::read_link(apm.root.join("home/.codex/skills/alpha-skill"))?
+            .starts_with(apm.root.join("brew/opt/alpha"))
+    );
+    apm.assert_skill("home/.claude/skills", "alpha")?;
+    apm.audit_user(&[])
 }
 
 #[test]

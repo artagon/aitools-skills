@@ -198,12 +198,15 @@ fn collect_transitioning_apm_targets(
     }
 
     for (&harness, decision) in &targets.decisions {
-        if decision.backend == RoutingBackend::Symlink
-            && harness
+        if decision.backend == RoutingBackend::Symlink {
+            let legacy_apm_name = (harness == HarnessId::Antigravity).then_some("antigravity");
+            if harness
                 .apm_target_name()
+                .or(legacy_apm_name)
                 .is_some_and(|name| ledger.options.managed_apm_targets.contains(name))
-        {
-            transitioning.insert(harness);
+            {
+                transitioning.insert(harness);
+            }
         }
     }
 
@@ -683,5 +686,29 @@ mod tests {
                     .any(|d| d.code == DiagnosticCode::ForeignSymlinkConflict)
         ));
         Ok(())
+    }
+
+    #[test]
+    fn collect_transitioning_apm_targets_recognizes_legacy_antigravity_in_managed_targets() {
+        let mut ledger = Ledger::new(Scope::User, None, PathBuf::from("/opt/homebrew"));
+        ledger
+            .options
+            .managed_apm_targets
+            .insert("antigravity".to_owned());
+
+        let mut targets = ResolvedTargets::default();
+        targets.decisions.insert(
+            HarnessId::Antigravity,
+            crate::targets::RoutingDecision {
+                harness: HarnessId::Antigravity,
+                backend: RoutingBackend::Symlink,
+                apm_target: None,
+                destination_dir: PathBuf::from("/tmp/home/.gemini/antigravity-cli/skills"),
+                reason: "symlink".to_owned(),
+            },
+        );
+
+        let transitioning = collect_transitioning_apm_targets(Some(&ledger), &targets);
+        assert!(transitioning.contains(&HarnessId::Antigravity));
     }
 }

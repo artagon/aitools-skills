@@ -503,3 +503,208 @@ fn project_scope_deploys_to_project_but_keeps_ledger_in_xdg_state() -> TestResul
     );
     Ok(())
 }
+
+#[test]
+fn local_non_tap_formula_does_not_block_list_doctor_sync_or_prune() -> TestResult {
+    let brew = Brew::new()?;
+    brew.add_skill("alpha", "alpha-skill", "Tap skill")?;
+
+    // Realistic Homebrew receipt for a formula installed from a local `.rb` file (`source.tap: null`).
+    let local_keg = brew.root.join("brew/Cellar/protobuf241/2.4.1");
+    let local_share = local_keg.join("share/protobuf241");
+    fs::create_dir_all(&local_share)?;
+    write_skill(
+        &local_share.join("skills/local-only"),
+        "local-only",
+        "Non-tap local skill",
+    )?;
+    let local_receipt = local_keg.join("INSTALL_RECEIPT.json");
+    fs::write(
+        &local_receipt,
+        serde_json::to_vec(&json!({
+            "homebrew_version": "4.4.26",
+            "source": {
+                "tap": null,
+                "tap_git_head": null,
+                "spec": "stable",
+                "path": "/Users/example/local/protobuf241.rb",
+                "versions": {
+                    "stable": "2.4.1",
+                    "head": null,
+                    "version_scheme": 0
+                }
+            }
+        }))?,
+    )?;
+    symlink(
+        Path::new("../Cellar/protobuf241/2.4.1"),
+        brew.root.join("brew/opt/protobuf241"),
+    )?;
+
+    let list = brew.run(&["list"], 0)?;
+    assert_eq!(list["diagnostics"], json!([]));
+    let formulae = list["data"]["formulae"]
+        .as_array()
+        .ok_or("missing formulae")?;
+    assert_eq!(formulae.len(), 1);
+    assert_eq!(formulae[0]["name"], "alpha");
+
+    let doctor = brew.run(&["doctor"], 0)?;
+    assert_eq!(doctor["data"]["summary"]["errors"], 0);
+    assert_eq!(doctor["data"]["brew"]["formulae"], 1);
+
+    let sync = brew.run(&["sync"], 0)?;
+    assert_eq!(sync["data"]["summary"]["errors"], 0);
+    assert_eq!(
+        fs::read_link(brew.dest("alpha-skill"))?,
+        brew.source("alpha", "alpha-skill")
+    );
+    assert!(!brew.dest("local-only").exists());
+
+    fs::remove_file(brew.root.join("brew/opt/alpha"))?;
+    let prune = brew.run(&["prune"], 0)?;
+    assert_eq!(prune["data"]["summary"]["errors"], 0);
+    assert!(!brew.dest("alpha-skill").is_symlink());
+
+    // Corrupt receipts must still fail closed across list, doctor, sync, and prune.
+    for corrupt in [
+        r#"{}"#,
+        r#"{"source":{}}"#,
+        r#"{"source":{"tap":""}}"#,
+        r#"{"source":{"tap":123}}"#,
+        "{not valid json",
+    ] {
+        fs::write(&local_receipt, corrupt)?;
+        for command in ["list", "doctor", "sync", "prune"] {
+            let blocked = brew.run(&[command], 1)?;
+            assert_diagnostic(&blocked, "invalid-package-manifest", "error");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn apm_narrowing_reconcile_strips_ci_env_while_audit_preserves_it() -> TestResult {
+    let brew = Brew::new()?;
+    brew.add_skill("alpha", "alpha-skill", "Original")?;
+    let ci_log = brew.root.join("ci.log");
+    brew.apm_stub(&format!(
+        r#"#!/bin/sh
+case "$1" in
+    --version) printf 'APM CLI version 0.39.1\n' ;;
+    install)
+        if [ -n "${{CI:-}}" ]; then
+            printf 'error: CI must be stripped for mutating apm install\n' >&2
+            exit 91
+        fi
+        printf 'install:%s\n' "${{CI:-<unset>}}" >> '{}'
+        /bin/mkdir -p "$HOME/.apm" "$HOME/.claude/skills/alpha-skill" || exit 1
+        if [ "$#" -ge 3 ]; then
+            /bin/cp "$3/skills/alpha-skill/SKILL.md" "$HOME/.claude/skills/alpha-skill/" || exit 1
+            printf 'name: user\ntargets:\n  - claude\n  - codex\ndependencies:\n  apm:\n    - %s\n' "$3" > "$HOME/.apm/apm.yml"
+        fi
+        ;;
+    audit)
+        printf 'audit:%s\n' "${{CI:-<unset>}}" >> '{}'
+        test "$2" = "--ci" && test -f apm.yml
+        ;;
+    *) exit 99 ;;
+esac
+"#,
+        ci_log.display(),
+        ci_log.display(),
+    ))?;
+
+    let run_with_ci = |args: &[&str]| -> TestResult<Value> {
+        let mut command = brew.cli();
+        command.env("CI", "true");
+        run_json(command, args, 0)
+    };
+
+    run_with_ci(&["sync", "--backend", "apm", "--target", "claude,codex"])?;
+    // Narrowing from claude,codex -> claude triggers bare `apm install -g` under CI=true.
+    run_with_ci(&[
+        "sync",
+        "--backend",
+        "auto",
+        "--target",
+        "claude,codex",
+        "--legacy-skill-paths",
+    ])?;
+    run_with_ci(&["audit", "--backend", "apm"])?;
+
+    let logged = fs::read_to_string(&ci_log)?;
+    let lines: Vec<&str> = logged.lines().collect();
+    assert!(lines.contains(&"install:<unset>"), "{logged}");
+    assert!(lines.contains(&"audit:true"), "{logged}");
+    assert!(
+        lines
+            .iter()
+            .filter(|line| line.starts_with("install:"))
+            .all(|line| *line == "install:<unset>"),
+        "{logged}"
+    );
+    Ok(())
+}
+
+#[test]
+fn legacy_antigravity_in_apm_manifest_is_stripped_even_when_unselected() -> TestResult {
+    let brew = Brew::new()?;
+    brew.add_skill("alpha", "alpha-skill", "Original")?;
+    brew.apm_stub(
+        r#"#!/bin/sh
+case "$1" in
+    --version) printf 'APM CLI version 0.39.1\n' ;;
+    install)
+        /bin/mkdir -p "$HOME/.claude/skills/alpha-skill" || exit 1
+        if [ "$#" -ge 3 ]; then
+            /bin/cp "$3/skills/alpha-skill/SKILL.md" "$HOME/.claude/skills/alpha-skill/" || exit 1
+        fi
+        ;;
+    *) exit 99 ;;
+esac
+"#,
+    )?;
+
+    let manifest = brew.root.join("home/.apm/apm.yml");
+    fs::create_dir_all(brew.root.join("home/.apm"))?;
+    fs::write(
+        &manifest,
+        format!(
+            "name: user\ntargets:\n  - claude\n  - antigravity\ndependencies:\n  apm:\n    - {}\n",
+            brew.root
+                .join("cache/aitools-skills/packages/alpha")
+                .display()
+        ),
+    )?;
+
+    let run_apm = |args: &[&str]| -> TestResult<Value> {
+        let mut cmd = brew.cli();
+        cmd.args(["--backend", "apm", "--target", "claude"]);
+        run_json(cmd, args, 0)
+    };
+
+    let diff = run_apm(&["diff"])?;
+    assert_eq!(diff["dry_run"], true);
+    assert!(
+        diff["data"]["unified_diffs"]
+            .as_array()
+            .is_some_and(|diffs| diffs.iter().any(|entry| {
+                entry["kind"] == "apm-manifest"
+                    && entry["diff"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("-  - antigravity"))
+            })),
+        "expected unified diff removing legacy antigravity target: {diff}"
+    );
+
+    let preview = run_apm(&["sync", "--dry-run"])?;
+    assert_eq!(preview["dry_run"], true);
+    assert!(fs::read_to_string(&manifest)?.contains("antigravity"));
+
+    run_apm(&["sync"])?;
+    let updated = fs::read_to_string(&manifest)?;
+    assert!(updated.contains("claude"), "{updated}");
+    assert!(!updated.contains("antigravity"), "{updated}");
+    Ok(())
+}

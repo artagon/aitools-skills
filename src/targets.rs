@@ -155,11 +155,10 @@ impl HarnessId {
             Self::Windsurf => Some("windsurf"),
             Self::Vscode => Some("vscode"),
             Self::Opencode => Some("opencode"),
-            Self::Antigravity => Some("antigravity"),
             Self::Kiro => Some("kiro"),
             Self::GrokBuild => Some("grok-build"),
             Self::Hermes => Some("hermes"),
-            Self::AntigravityIde | Self::Kimi | Self::Qwen => None,
+            Self::Antigravity | Self::AntigravityIde | Self::Kimi | Self::Qwen => None,
         }
     }
 
@@ -186,9 +185,10 @@ pub struct HarnessSpec {
     pub id: HarnessId,
     pub display_name: String,
     pub aliases: Vec<String>,
-    /// OpenAPM target name (`None` for symlink-only harnesses such as `kimi`, `qwen`, `antigravity-ide`).
+    /// OpenAPM target name (`None` for symlink-only harnesses such as `antigravity`,
+    /// `antigravity-ide`, `kimi`, `qwen`).
     pub apm_target: Option<String>,
-    /// True if `apm --target all` omits this target (e.g. `antigravity`).
+    /// True if `apm --target all` omits this target (e.g. `hermes`, `agent-skills`).
     pub apm_explicit_only: bool,
     /// True if canonical APM paths deploy into shared `~/.agents/skills/`.
     pub uses_shared_agents_dir: bool,
@@ -477,7 +477,7 @@ impl HarnessRegistry {
                     let lower = token.to_ascii_lowercase();
                     if lower == "all" {
                         return Err(AppError::Usage(
-                            "bare target `all` is not allowed (it omits explicit-only targets such as `antigravity` and creates unused agent dotdirs); use `--all-detected` or pass explicit target names".to_owned(),
+                            "bare target `all` is not allowed (it omits explicit-only targets such as `hermes` and creates unused agent dotdirs); use `--all-detected` or pass explicit target names".to_owned(),
                         ));
                     }
                     if lower == "detected" {
@@ -1053,8 +1053,8 @@ fn builtin_specs() -> [HarnessSpec; 16] {
             id: HarnessId::Antigravity,
             display_name: "Google Antigravity CLI".to_owned(),
             aliases: vec!["agy".to_owned(), "antigravity-cli".to_owned()],
-            apm_target: Some("antigravity".to_owned()),
-            apm_explicit_only: true,
+            apm_target: None,
+            apm_explicit_only: false,
             uses_shared_agents_dir: false,
             user_skills_rel: PathBuf::from(".gemini/antigravity-cli/skills"),
             legacy_user_skills_rel: None,
@@ -1235,11 +1235,15 @@ mod tests {
         }
 
         // Verify explicit-only and symlink-only metadata invariants.
+        let hermes = registry.get(HarnessId::Hermes).ok_or("missing hermes")?;
+        assert!(hermes.apm_explicit_only);
+        assert_eq!(hermes.apm_target.as_deref(), Some("hermes"));
+
         let agy = registry
             .get(HarnessId::Antigravity)
             .ok_or("missing antigravity")?;
-        assert!(agy.apm_explicit_only);
-        assert_eq!(agy.apm_target.as_deref(), Some("antigravity"));
+        assert!(!agy.apm_explicit_only);
+        assert_eq!(agy.apm_target, None);
         assert_eq!(
             agy.user_skills_rel,
             PathBuf::from(".gemini/antigravity-cli/skills")
@@ -1418,7 +1422,7 @@ mod tests {
             BTreeSet::from([HarnessId::Antigravity, HarnessId::AntigravityIde])
         );
 
-        // Without `--antigravity-ide`, auto-selection does NOT select AntigravityIde.
+        // Without `--antigravity-ide`, auto-selection selects only Antigravity (routed via symlink).
         let r_without_flag = registry.resolve_targets(
             &paths,
             &env,
@@ -1432,10 +1436,19 @@ mod tests {
             r_without_flag.selected,
             BTreeSet::from([HarnessId::Antigravity])
         );
-        assert_eq!(r_without_flag.apm_targets, vec!["antigravity".to_owned()]);
-        assert!(r_without_flag.symlink_targets.is_empty());
+        assert!(r_without_flag.apm_targets.is_empty());
+        assert_eq!(r_without_flag.symlink_targets, vec![HarnessId::Antigravity]);
+        let cli_decision = r_without_flag
+            .decisions
+            .get(&HarnessId::Antigravity)
+            .ok_or("missing antigravity decision")?;
+        assert_eq!(cli_decision.backend, RoutingBackend::Symlink);
+        assert_eq!(
+            cli_decision.destination_dir,
+            home.join(".gemini/antigravity-cli/skills")
+        );
 
-        // With `--antigravity-ide`, AntigravityIde IS selected and routed via symlink backend.
+        // With `--antigravity-ide`, both Antigravity CLI and IDE are routed via symlink backend to distinct dirs.
         let r_with_flag = registry.resolve_targets(
             &paths,
             &env,
@@ -1449,8 +1462,11 @@ mod tests {
             r_with_flag.selected,
             BTreeSet::from([HarnessId::Antigravity, HarnessId::AntigravityIde])
         );
-        assert_eq!(r_with_flag.apm_targets, vec!["antigravity".to_owned()]);
-        assert_eq!(r_with_flag.symlink_targets, vec![HarnessId::AntigravityIde]);
+        assert!(r_with_flag.apm_targets.is_empty());
+        assert_eq!(
+            r_with_flag.symlink_targets,
+            vec![HarnessId::Antigravity, HarnessId::AntigravityIde]
+        );
         let ide_decision = r_with_flag
             .decisions
             .get(&HarnessId::AntigravityIde)
@@ -1485,7 +1501,7 @@ mod tests {
             scope: Scope::User,
             backend: BackendChoice::Auto,
             requested_targets: vec![
-                "claude,codex,copilot,cursor,gemini,windsurf,antigravity,vscode".to_owned(),
+                "claude,codex,copilot,cursor,gemini,windsurf,hermes,vscode".to_owned(),
             ],
             legacy_skill_paths: true,
             apm_available: true,
@@ -1498,8 +1514,8 @@ mod tests {
         assert_eq!(
             resolved.apm_targets,
             vec![
-                "antigravity".to_owned(),
                 "claude".to_owned(),
+                "hermes".to_owned(),
                 "vscode".to_owned(),
             ]
         );
@@ -1551,8 +1567,8 @@ mod tests {
         assert_eq!(
             apm_resolved.apm_targets,
             vec![
-                "antigravity".to_owned(),
                 "claude".to_owned(),
+                "hermes".to_owned(),
                 "vscode".to_owned(),
             ]
         );
@@ -1665,7 +1681,7 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_explicit_target_and_symlink_only_harnesses_route_correctly()
+    fn symlink_only_harnesses_including_antigravity_route_correctly()
     -> Result<(), Box<dyn std::error::Error>> {
         let tmp = TempDir::new()?;
         let home = tmp.path().join("home");
@@ -1679,25 +1695,38 @@ mod tests {
         let paths = test_paths(&tmp, &env, None)?;
         let registry = HarnessRegistry::builtin();
 
-        // Auto mode with APM available: antigravity -> explicit APM target; kimi/qwen/antigravity-ide -> Symlink.
+        // Auto mode with APM available: hermes/grok-build -> APM; antigravity/antigravity-ide/kimi/qwen -> Symlink.
         let auto_res = registry.resolve_targets(
             &paths,
             &env,
             &TargetResolveRequest {
                 backend: BackendChoice::Auto,
-                requested_targets: vec!["agy,kimi,qwen,agy-ide,grok".to_owned()],
+                requested_targets: vec!["agy,kimi,qwen,agy-ide,grok,hermes".to_owned()],
                 apm_available: true,
                 ..TargetResolveRequest::default()
             },
         )?;
         assert_eq!(
             auto_res.apm_targets,
-            vec!["antigravity".to_owned(), "grok-build".to_owned()]
+            vec!["grok-build".to_owned(), "hermes".to_owned()]
         );
         assert!(!auto_res.apm_targets.iter().any(|t| t == "all"));
         assert_eq!(
             auto_res.symlink_targets,
-            vec![HarnessId::AntigravityIde, HarnessId::Kimi, HarnessId::Qwen]
+            vec![
+                HarnessId::Antigravity,
+                HarnessId::AntigravityIde,
+                HarnessId::Kimi,
+                HarnessId::Qwen,
+            ]
+        );
+        assert_eq!(
+            auto_res
+                .decisions
+                .get(&HarnessId::Antigravity)
+                .ok_or("missing antigravity")?
+                .destination_dir,
+            home.join(".gemini/antigravity-cli/skills")
         );
         assert_eq!(
             auto_res
@@ -1722,15 +1751,20 @@ mod tests {
             &env,
             &TargetResolveRequest {
                 backend: BackendChoice::Apm,
-                requested_targets: vec!["agy,kimi,qwen,agy-ide".to_owned()],
+                requested_targets: vec!["hermes,agy,kimi,qwen,agy-ide".to_owned()],
                 allow_symlink_fallback: false,
                 apm_available: true,
                 ..TargetResolveRequest::default()
             },
         )?;
-        assert_eq!(apm_strict_res.apm_targets, vec!["antigravity".to_owned()]);
+        assert_eq!(apm_strict_res.apm_targets, vec!["hermes".to_owned()]);
         assert!(apm_strict_res.symlink_targets.is_empty());
-        for sym_id in [HarnessId::AntigravityIde, HarnessId::Kimi, HarnessId::Qwen] {
+        for sym_id in [
+            HarnessId::Antigravity,
+            HarnessId::AntigravityIde,
+            HarnessId::Kimi,
+            HarnessId::Qwen,
+        ] {
             let dec = apm_strict_res
                 .decisions
                 .get(&sym_id)
@@ -1749,16 +1783,21 @@ mod tests {
             &env,
             &TargetResolveRequest {
                 backend: BackendChoice::Apm,
-                requested_targets: vec!["agy,kimi,qwen,agy-ide".to_owned()],
+                requested_targets: vec!["hermes,agy,kimi,qwen,agy-ide".to_owned()],
                 allow_symlink_fallback: true,
                 apm_available: true,
                 ..TargetResolveRequest::default()
             },
         )?;
-        assert_eq!(apm_fallback_res.apm_targets, vec!["antigravity".to_owned()]);
+        assert_eq!(apm_fallback_res.apm_targets, vec!["hermes".to_owned()]);
         assert_eq!(
             apm_fallback_res.symlink_targets,
-            vec![HarnessId::AntigravityIde, HarnessId::Kimi, HarnessId::Qwen]
+            vec![
+                HarnessId::Antigravity,
+                HarnessId::AntigravityIde,
+                HarnessId::Kimi,
+                HarnessId::Qwen,
+            ]
         );
 
         Ok(())

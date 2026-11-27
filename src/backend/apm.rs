@@ -203,6 +203,9 @@ impl ApmBackend {
     }
 
     /// Spawn one validated `apm` invocation with isolated `HOME`/XDG variables from `paths`.
+    ///
+    /// Clears `CI` so OpenAPM 0.39+ does not auto-enable `--frozen` during mutating
+    /// `install`/`uninstall` reconciliation when `apm.lock.yaml` already exists.
     fn run(&self, paths: &AppPaths, invocation: &Invocation) -> Result<Output, AppError> {
         guard_argv(&invocation.args)?;
         ensure_working_dir(&invocation.cwd)?;
@@ -216,6 +219,7 @@ impl ApmBackend {
             .env("XDG_CACHE_HOME", &paths.xdg_cache_home)
             .env("XDG_STATE_HOME", &paths.xdg_state_home)
             .env("XDG_DATA_HOME", &paths.xdg_data_home)
+            .env_remove("CI")
             .stdin(Stdio::null());
         let output = spawn_output(&mut command, &label)?;
         if !output.status.success() {

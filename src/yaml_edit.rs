@@ -1581,6 +1581,7 @@ dependencies:
     #[test]
     fn unknown_target_names_fail_closed() -> TestResult {
         for bad in [
+            "antigravity",
             "kimi",
             "qwen",
             "antigravity-ide",
@@ -1611,7 +1612,6 @@ dependencies:
             "windsurf",
             "vscode",
             "opencode",
-            "antigravity",
             "kiro",
             "grok-build",
             "hermes",

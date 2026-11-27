@@ -7,7 +7,7 @@
 - **Relocatable Homebrew & XDG path safety:** Honor `HOME`, `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME`, and `XDG_DATA_HOME` via `src/paths.rs`. Resolve `HOMEBREW_PREFIX` with strict precedence (`--brew-prefix` > `HOMEBREW_PREFIX` env > `current_exe()` ancestor containing `opt/` > `brew --prefix` > well-known prefixes). Never dereference `opt/<formula>` symlinks to versioned `Cellar/<formula>/<version>/` paths.
 - **OpenAPM & symlink safety invariants:**
   - `--dry-run` and `diff` must be 100% write-free and must NEVER invoke `apm`.
-  - Never pass `--legacy-skill-paths` or bare `--target all` to `apm`. Route `--legacy-skill-paths`, `kimi`, `qwen`, `antigravity-ide`, and custom-`XDG_CONFIG_HOME` `opencode` strictly through the native `opt_pkgshare` symlink backend.
+  - Never pass `--legacy-skill-paths` or bare `--target all` to `apm`. Route `--legacy-skill-paths`, `antigravity`, `antigravity-ide`, `kimi`, `qwen`, and custom-`XDG_CONFIG_HOME` `opencode` strictly through the native `opt_pkgshare` symlink backend.
   - Schedule APM teardown (`PruneApm` / `ReconcileApmTargets`) strictly BEFORE symlink creation (`ApplySymlinks`) on `apm -> symlink` transitions so prior APM-copied directories never trigger `unmanaged-dir-conflict`.
   - When 0 tap formulae or 0 APM targets remain, prune stale ledger-tracked APM entries and skip `apm install`.
   - Non-Homebrew symlinks ALWAYS fail closed (`exit 1`) even when `--force` is set.
